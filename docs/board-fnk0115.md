@@ -12,6 +12,11 @@ Everything below compiles (IDF 5.4.1, the release toolchain) and the world
 passes every selftest in the simulator. On the first board the panel comes up
 and the picture is steady (check 4); the rest of "First flash" is still open.
 
+> **Not working very well yet: there are still issues.** Expect rough edges
+> on this board. For example, the picture can still flicker now and then
+> while the advisor computes (check 4), and the frame rate is low (check 6).
+> Touch and Wi-Fi are not fully checked. Treat this port as experimental.
+
 ## The FNK0115 build (`TANK_WIDE`): an 800 x 480 tank
 
 The panel is far bigger than the 448 x 368 frame, and an RGB panel has no
@@ -98,8 +103,9 @@ FNK_PORT=/dev/ttyUSB0 tools/flash_fnk0115.sh          # later: the app (and otad
 or by hand: `idf.py -B <dir> -DSDKCONFIG=<dir>/sdkconfig
 "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.fnk0115" build`. Like
 every board, this needs `firmware/keys/ota_signing_key.pem` (tools/ota_key.sh)
-and uses IDF 5.4.1. The project does not configure on IDF 6.x yet: the
-`json` component moved to the registry there, which affects every board.
+and builds on IDF 5.4.1 (the release toolchain) or 6.1. On IDF 6 the built-in
+`json` component is gone, so main/idf_component.yml pulls `espressif/cjson`
+from the registry there.
 
 ## First flash: what to check
 
