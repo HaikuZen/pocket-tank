@@ -1012,7 +1012,7 @@ static void run(tank_t *t, char *line) {
     } else if (!strcmp(c, "grassloop")) {            /* grassloop [on|off]: the back grass from the loop (0.3.9.3, render.c THE GRASS LOOP; not saved) */
         if (argc > 1) device_grass_loop_on(!strcmp(argv[1], "on"));   /* (under the render lock: a core-1 slice may be mid-bake) */
         ESP_LOGI(TAG, "grassloop: %s", render_grass_loop_is_on() ? "ON" : "off");
-#ifndef TANK_P4   /* (the big screens keep no black box in 0.4.3: blackbox.h) */
+#if !defined(TANK_P4) && !defined(TANK_WIDE_1024)   /* (the big screens and the CrowPanel P4 keep no black box in 0.4.3: blackbox.h) */
     } else if (!strcmp(c, "blackbox")) {             /* blackbox [all] | blackbox recover | blackbox test rwdt|panic: THE BLACK BOX (0.4.3, blackbox.h) */
         if (argc > 2 && !strcmp(argv[1], "test")) device_blackbox_test(argv[2]);
         else if (argc > 1 && !strcmp(argv[1], "recover")) ESP_LOGI(TAG, "I2C bus recovery by hand: the PMIC %s", i2c_guard_recover("by hand (director)") ? "answers" : "DOES NOT ANSWER");

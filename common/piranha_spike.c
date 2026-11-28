@@ -1136,35 +1136,6 @@ static void draw_mesh(piranha_spike_t *R, uint16_t *fb, int stride, float zc, fl
 }
 
 /* ------------------------------------------------------------------ the cloud, the meat, the little things */
-static void blend_disc(const piranha_spike_t *R, uint16_t *fb, int stride, float cx, float cy, float r, v3 c, float a) {
-    if (a < 0.01f || r < 0.5f) return;
-    int x0 = (int)(cx - r), x1 = (int)(cx + r) + 1, y0 = (int)(cy - r), y1 = (int)(cy + r) + 1;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > R->w - 1) x1 = R->w - 1;
-    if (y1 > R->h - 1) y1 = R->h - 1;
-    int cr = (int)(c.x * 31 * 256), cg = (int)(c.y * 63 * 256), cb = (int)(c.z * 31 * 256);
-    float ir2 = 1.0f / (r * r);
-    int A8 = (int)(a * 256);
-    for (int y = y0; y <= y1; y++) {
-        float dy = y + 0.5f - cy, dy2 = dy * dy;
-        if (dy2 >= r * r) continue;
-        float hw = fsqrt(r * r - dy2);
-        int xs = (int)(cx - hw), xe = (int)(cx + hw);
-        if (xs < x0) xs = x0;
-        if (xe > x1) xe = x1;
-        uint16_t *row = fb + y * stride;
-        for (int x = xs; x <= xe; x++) {
-            float dx = x + 0.5f - cx, q = 1 - (dx * dx + dy2) * ir2;
-            if (q <= 0) continue;
-            int w8 = (int)(q * q * A8);                      /* 0..256 */
-            uint16_t d = FBX(row[x]);
-            int dr = (d >> 11) & 31, dg = (d >> 5) & 63, db = d & 31;
-            dr += ((cr >> 8) - dr) * w8 >> 8; dg += ((cg >> 8) - dg) * w8 >> 8; db += ((cb >> 8) - db) * w8 >> 8;
-            row[x] = FBX((dr << 11) | (dg << 5) | db);
-        }
-    }
-}
 /* THE CLOUD: each puff adds to a coarse lattice (a few dozen points), and each covered pixel is blended ONCE per layer
    from its cell's four corners - not once per overlapping puff (the first board run: 84 puffs cost 13-18 ms, 19 fps) */
 static void stamp_puff(piranha_spike_t *R, const puff_t *q, int layer) {

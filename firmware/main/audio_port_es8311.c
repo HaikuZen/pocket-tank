@@ -55,6 +55,12 @@ static const char *TAG = "audio";
 #define PIN_I2S_DOUT  (board_is_watch() ? W_PIN_I2S_DOUT : 8)        /* ESP -> codec DSDIN */
 #define PIN_AMP_EN    46       /* NS4150B CTRL, 10k pulldown on the board */
 #endif
+#ifndef NO_CODEC                 /* every board but the CrowPanel: an ES8311 (the Tab5's ES8388), the amp's enable active high */
+#define NO_CODEC      0
+#endif
+#ifndef AMP_ON_LEVEL
+#define AMP_ON_LEVEL  1
+#endif
 #define BLOCK         160      /* 10 ms at 16 kHz */
 #define IDLE_US       (2 * 1000000LL)
 #define CODEC_RAIL    "aldo1"  /* A3V3: the codec's AVDD + the mic */

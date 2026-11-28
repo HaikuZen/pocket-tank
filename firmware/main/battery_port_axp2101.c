@@ -80,7 +80,7 @@ bool battery_port_init(i2c_master_bus_handle_t bus) {
     i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7,
                                 .device_address = AXP2101_ADDR, .scl_speed_hz = 400000 };
     if (i2c_master_bus_add_device(bus, &cfg, &s_dev) != ESP_OK) return false;
-#ifndef TANK_P4   /* (the big screens have no black box in 0.4.3: blackbox.h) */
+#if !defined(TANK_P4) && !defined(TANK_WIDE_1024)   /* (the big screens and the CrowPanel P4 have no black box in 0.4.3: blackbox.h) */
     {   /* THE BLACK BOX (0.4.3): the PMIC as this boot found it - why the last run ended (power-off source), what woke it, the
            protections that can cut the power (the watchdog 18/19, PWROFF_EN 22, the DCDC under-voltage cut 23, the VSYS
            level 24), before anything below writes them. The watch's REG 90 is the one display_port read before switching

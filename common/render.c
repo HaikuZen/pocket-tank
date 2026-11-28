@@ -12778,13 +12778,6 @@ static bool give_line(const tank_t *t, int fish, char *out, size_t n) {
     }
     return false;
 }
-static void give_button(ctx_t *c, int x, int y, int w, int h, int look, int scale) {
-    if (look == GV_GIVE)   { button(c, x, y, w, h, 0x1c2f36, GIVE_GOLD, "GIVE", scale); return; }
-    if (look == GV_ASKING) { button(c, x, y, w, h, 0x155e58, GIVE_GOLD, "ASKING", scale); return; }
-    const char *s = look == GV_LEAVING ? "GIVEN" : "GIVE";                /* dim: not now (or on its way) */
-    rect_fill(c, x, y, w, h, 0x04141a); rect_edge(c, x, y, w, h, MSP_DIM);
-    draw_text(c, x + (w - text_w(s, scale)) / 2, y + (h - 7 * scale) / 2, scale, MSP_DIM, s);
-}
 /* a tap on GIVE - the keeper card's or the stat card's box: the GIVE modal (GIVE, ASKING and the dim GIVE alike; GIVEN is no button) */
 static void give_tap(const tank_t *t, int fish) {
     int look = give_look(t, fish);

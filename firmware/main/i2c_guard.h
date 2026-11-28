@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include "i2c_guard_rule.h"
 
-#ifndef TANK_P4
+#if !defined(TANK_P4) && !defined(TANK_WIDE_1024)   /* (nor the CrowPanel P4, as the black box) */
 void     i2c_guard_boot_clear(int sda, int scl);   /* before i2c_new_master_bus: the lock made, the lines freed */
 bool     i2c_guard_boot_stuck(void);               /* the boot found SDA or SCL held low */
 bool     i2c_guard_boot_freed(void);               /* ... and the pulses let it go */

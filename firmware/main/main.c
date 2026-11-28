@@ -73,8 +73,21 @@
 #include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "esp_sleep.h"
+#include "esp_idf_version.h"
 #include "driver/rtc_io.h"
 #include "soc/soc_caps.h"
+
+/* what woke the chip, as a bitmap of BIT(esp_sleep_wakeup_cause_t): IDF 6
+ * deprecates the single cause for esp_sleep_get_wakeup_causes(); 5.4 has
+ * only the single one (UNDEFINED, 0, on a cold boot) */
+static uint32_t wake_causes(void) {
+#if ESP_IDF_VERSION_MAJOR >= 6
+    return esp_sleep_get_wakeup_causes();
+#else
+    return BIT(esp_sleep_get_wakeup_cause());
+#endif
+}
+#define WOKE_BY(c) ((wake_causes() & BIT(c)) != 0)
 
 /* BOOT (GPIO0, active low, RTC-wake capable): the reset chord (held + a tap
  * on the glass), the director's deep-sleep wake, and the sleep key only on a
@@ -341,14 +354,15 @@ static bool s_btn_used;   /* this press opened the reset prompt: no drowse, no p
 static int battery_pct(void) { float f; bool c; return battery_port_read(&f, &c) ? (int)(f * 100 + 0.5f) : -1; }
 /* the watch with no panel restarts (0.4.3) - but never while this image is a fresh update still on trial (a restart then
    rolls it back: it is marked good after OTA_VALID_FRAMES), nor at a wake from deep sleep (a restart makes it a cold boot) */
+#ifdef TANK_WATCH                      /* (their only callers are the watch's) */
 static bool image_pending_verify(void) {
     const esp_partition_t *run = esp_ota_get_running_partition(); esp_ota_img_states_t st;
     return run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
 }
 static bool woke_from_deep_sleep(void) {
-    const esp_sleep_wakeup_cause_t c = esp_sleep_get_wakeup_cause();
-    return c == ESP_SLEEP_WAKEUP_EXT0 || c == ESP_SLEEP_WAKEUP_EXT1 || c == ESP_SLEEP_WAKEUP_TIMER;
+    return (wake_causes() & (BIT(ESP_SLEEP_WAKEUP_EXT0) | BIT(ESP_SLEEP_WAKEUP_EXT1) | BIT(ESP_SLEEP_WAKEUP_TIMER))) != 0;
 }
+#endif
 /* what the black box's heartbeat says the tank was doing (0.4.3) */
 static void bb_fill(bb_state_t *s, bool grace, float fps) {
     memset(s, 0, sizeof *s);
@@ -498,8 +512,18 @@ static void clock_lag_put(int lag, int ok) {    /* NVS "netlag" and "netok" toge
     nvs_handle_t h;
     if (nvs_open("tank", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "netlag", (uint8_t)lag); nvs_set_u8(h, "netok", (uint8_t)ok); nvs_commit(h); nvs_close(h); }
 }
+/* who asks the internet for the time at boot: a board with the PMIC (its night can be a power-off), and the FNK0115 /
+   CrowPanel P4 (TANK_WIDE, 2026-11-28): no PMIC, but no clock chip either and USB power only, so every power cut
+   stops their clock just the same - the 1.75C's path (a seed at the save's stamp, the stretch owed, the next good sync
+   lives it through). Their night stays a deep sleep (night_powers_off: only a PMIC powers off) */
+static bool net_clock_asks(void) {
+#ifdef TANK_WIDE
+    if (!s_rtc) return true;
+#endif
+    return s_pmic;
+}
 static void net_clock_boot(uint16_t *fb) {  /* before the tank exists: the radio has the internal heap to itself */
-    if (!s_pmic || !net_saved()) return;
+    if (!net_clock_asks() || !net_saved()) return;
     const clock_gate_in_t g = { .rtc = s_rtc, .real = nvs_u8("netclk", 0), .set = clock_port_now_unix() != 0, .ok_before = nvs_u8("netok", 0),
                                 .lag = clock_lag_of(nvs_u8("netlag", 255)), .gave = nvs_u8("netgave", 0), .missed = net_time_missed() };
     const bool real = g.real, set = g.set;
@@ -586,7 +610,7 @@ static void net_clock_rebase(void) {        /* after progression_boot / _wake: a
     progression_settings_changed();          /* the save stamps the new clock within SAVE_MIN_GAP_S: the one before it carries the
                                                 old clock (the no-cell 1.8's chip was 9 h behind, 2026-10-24) and a power cut
                                                 before the heartbeat would live that jump */
-    ESP_LOGI(TAG, "clock: on real time from now on - nights can be a power-off");
+    ESP_LOGI(TAG, "clock: on real time from now on%s", s_pmic ? " - nights can be a power-off" : " (no PMIC: the night stays a deep sleep)");
 }
 void device_clock_log(void) {               /* director `clock` */
     char why[80] = "none"; size_t n = sizeof why;
@@ -679,7 +703,7 @@ static void enter_sleep_for(int wake_after_s) {
         esp_sleep_enable_timer_wakeup(left < KEY_POLL_US ? left : KEY_POLL_US);
         esp_light_sleep_start();
         blackbox_crumb_phase(BB_PH_GRACE);
-        esp_sleep_wakeup_cause_t why = esp_sleep_get_wakeup_cause();
+        const bool by_gpio = WOKE_BY(ESP_SLEEP_WAKEUP_GPIO);
         if (!boot_stuck) gpio_wakeup_disable(BTN_SLEEP);
         if (pwr_sensed() && !pwr_stuck) gpio_wakeup_disable(PWR_SENSE);
         /* wake sources are STICKY in ESP-IDF (s_config.wakeup_triggers): the
@@ -688,7 +712,7 @@ static void enter_sleep_for(int wake_after_s) {
          * two-stage change lasted exactly 3 minutes). Drop everything each
          * slice, then arm stage 2's own. */
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-        if (why == ESP_SLEEP_WAKEUP_GPIO || battery_port_key_poll()) { pressed = true; break; }
+        if (by_gpio || battery_port_key_poll()) { pressed = true; break; }
     }
     if (pressed) {                              /* a quick wake: resume in place */
         keys_up_wait("the wake");                /* the wake press, still down (stuck: the tank comes back anyway) */
@@ -777,7 +801,7 @@ static void deep_sleep_now(int wake_after_s) {
     }
     if (wake_after_s > 0) esp_sleep_enable_timer_wakeup((int64_t)wake_after_s * 1000000);
     audio_port_deep_sleep_pins();
-#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP     /* (the P4 holds pads one by one through deep sleep: gpio_hold_en is enough there) */
+#if SOC_GPIO_SUPPORT_HOLD_IO_IN_DSLP && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP   /* (the P4 holds pads one by one through deep sleep: gpio_hold_en is enough there; on IDF 5.4 it has no gpio_deep_sleep_hold_*) */
     gpio_deep_sleep_hold_en();
 #endif
     ESP_LOGI(TAG, "digital pads held + isolated");
@@ -2855,12 +2879,12 @@ void device_provision_request(void) {
 
 void app_main(void) {
     ESP_LOGI(TAG, "pocket-tank v%s %s (build %s) for %s boot%s", PT_RELEASE, PT_RELEASE_STAGE, version_port_string(), PT_BOARD,
-             esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0 || esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1 ? " (woken by button)" : "");
+             WOKE_BY(ESP_SLEEP_WAKEUP_EXT0) || WOKE_BY(ESP_SLEEP_WAKEUP_EXT1) ? " (woken by button)" : "");
     blackbox_boot_begin();                   /* THE BLACK BOX (0.4.3): the reset reason and the run before's breadcrumb, before anything else runs */
     gpio_config_t btn = { .pin_bit_mask = 1ULL << BTN_SLEEP, .mode = GPIO_MODE_INPUT,
                           .pull_up_en = GPIO_PULLUP_ENABLE };
     gpio_config(&btn);
-#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
+#if SOC_GPIO_SUPPORT_HOLD_IO_IN_DSLP && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
     gpio_deep_sleep_hold_dis();              /* a deep-sleep wake is a boot: the night's pad holds end here */
 #endif
     nvs_start();
@@ -3072,8 +3096,8 @@ void app_main(void) {
         collection_set_more(more);
         ESP_LOGI(TAG, "visitor pages 2..%d %s (%u B)", COLL_PAGES, more ? "PSRAM" : "none: the collection stops at its first page", (unsigned)collection_more_size());
     }
-    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-    bool from_sleep = cause == ESP_SLEEP_WAKEUP_EXT0 || cause == ESP_SLEEP_WAKEUP_EXT1 || cause == ESP_SLEEP_WAKEUP_TIMER;
+    const uint32_t causes = wake_causes();
+    bool from_sleep = (causes & (BIT(ESP_SLEEP_WAKEUP_EXT0) | BIT(ESP_SLEEP_WAKEUP_EXT1) | BIT(ESP_SLEEP_WAKEUP_TIMER))) != 0;
     if (progression_erase_pending()) {       /* an ERASE EVERYTHING this boot has to finish (a power cut, a refused write): the same page first,
                                                 as the direct path shows it - the shelf's erase below can take a while on a full shelf */
         ESP_LOGW(TAG, "ERASE EVERYTHING was not finished: ERASING on the glass, then the rest of it");
@@ -3099,7 +3123,7 @@ void app_main(void) {
         float h = progression_wake(&tank, clock_port_now_unix());
         s_boot_lived_h = h;
         ESP_LOGI(TAG, "wake from deep sleep (%s): %s%.1f h simulated | hunger[0] %.1f | battery %d%% %d mV",
-                 cause == ESP_SLEEP_WAKEUP_TIMER ? "timer" : cause == ESP_SLEEP_WAKEUP_EXT1 ? "the PWR key" : "BOOT", h < 0 ? "no clock, " : "", h < 0 ? 0.0f : h,
+                 (causes & BIT(ESP_SLEEP_WAKEUP_TIMER)) ? "timer" : (causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) ? "the PWR key" : "BOOT", h < 0 ? "no clock, " : "", h < 0 ? 0.0f : h,
                  tank.n_fish ? tank.fish[0].hunger : 0.0f, battery_pct(), battery_port_vbat_mv());
         batlog_add(battery_pct(), battery_port_vbat_mv(), 0, true, "wake");
         net_clock_rebase();

@@ -1161,6 +1161,8 @@ int render_ms_down(void);
 #define MSP_FOOT_Y    371               /* the arcs: the outer corners (frame x 33, 376) at 6 px in; 35 px off the bottom at the middle */
 #elif defined(TANK_SQUARE)
 #define MSP_FOOT_Y    382               /* flat: the last row at frame y 467, 12 above the glass's 480 (the 40 px corners end before the buttons) */
+#elif defined(TANK_WIDE)
+#define MSP_FOOT_Y    (TANK_H - 1 - MSP_FOOT_GAP - (MSP_CLOSE_H - 1) - PAGE_Y)   /* flat, square corners: the last row MSP_FOOT_GAP above the glass's bottom (800 x 480: page y 382; 1024 x 600: 442) */
 #elif defined(TANK_P4)
 #define MSP_FOOT_Y    (326 + render_ms_down())   /* (THE BIG SCREENS' KEEPER PAGE: down with the TANK row past six rows) */
 #else

@@ -32,7 +32,7 @@ typedef struct {
     uint32_t heals;                       /* panel-rail heals since boot */
 } bb_state_t;
 
-#ifndef TANK_P4
+#if !defined(TANK_P4) && !defined(TANK_WIDE_1024)   /* (nor the CrowPanel P4: its panic record reads Xtensa frames, and it is RISC-V) */
 void blackbox_boot_begin(void);           /* first thing in app_main: the reset reason, the run before's breadcrumb and panic */
 void blackbox_boot_pmic(const uint8_t regs[BB_PMIC_N], uint16_t ok);   /* battery_port_init: the PMIC as found */
 void blackbox_boot_board(int tries);      /* display_port_init: how many probes it took to know the board (0: never) */

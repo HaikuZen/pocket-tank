@@ -1,6 +1,6 @@
 set(SRCS main.c director.c brightness.c batlog.c codec_port.c advisor_llm_esp.c battery_port_axp2101.c imu_port_qmi8658.c
          update_mode.c model_trailer.c link_dev.c)
-if(NOT CONFIG_POCKET_TANK_P4)   # THE BLACK BOX and THE I2C BUS GUARD (0.4.3): the pocket boards only. The big screens have never run them (blackbox.h)
+if(NOT CONFIG_POCKET_TANK_P4 AND NOT CONFIG_POCKET_TANK_CROWP4)   # THE BLACK BOX and THE I2C BUS GUARD (0.4.3): the pocket boards only. The big screens have never run them (blackbox.h); the CrowPanel P4 neither (RISC-V: the panic record is Xtensa)
     list(APPEND SRCS blackbox.c blackbox_ring.c i2c_guard.c)
 endif()
 # sd_spike.c (the tank switcher's step 2 test, `sd test`) is left out of 0.3.9.3 (docs/release-0.3.9.3.md D2): it comes
@@ -35,23 +35,25 @@ else()
 endif()
 if(IDF_VERSION_MAJOR GREATER_EQUAL 6)           # IDF 6: cJSON from the registry (idf_component.yml), no built-in `json`
     set(PT_JSON espressif__cjson)
+    set(PT_IDF6_REQ esp_hal_wdt)                 # (the black box's RTC watchdog: IDF 6 moved the WDT HAL into its own component)
 else()
     set(PT_JSON json)
 endif()
 set(REQ tankcore llm esp_partition spi_flash esp_timer esp_driver_spi esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_usb_serial_jtag esp_driver_uart esp_driver_ledc esp_lcd nvs_flash esp_app_format
-        esp_wifi esp_netif esp_event esp_http_client esp_https_ota app_update ${PT_JSON} mbedtls bootloader_support fatfs sdmmc esp_driver_sdspi)
+        esp_wifi esp_netif esp_event esp_http_client esp_https_ota app_update ${PT_JSON} mbedtls bootloader_support fatfs sdmmc esp_driver_sdspi ${PT_IDF6_REQ})
 if(IDF_TARGET STREQUAL "esp32p4")   # the home tank: the PPA scales its frame, LEDC dims its backlight, UART0 is its console
     list(APPEND REQ esp_driver_ppa esp_driver_ledc esp_driver_uart esp_mm)
 endif()
 if("$ENV{PT_P4_RADIO}" STREQUAL "1")   # ... and, with its radio, the hosted stack (firmware/radio: the components come in with this alone)
     list(APPEND REQ pt_radio_deps esp_hosted esp_wifi_remote)
 endif()
-if(CONFIG_POCKET_TANK_CROWP4)   # the CrowPanel P4: its panel and its C6's hosted Wi-Fi (firmware/crowp4, brought in by firmware/CMakeLists.txt)
-    if(NOT "$ENV{PT_CROWP4}" STREQUAL "1")   # (firmware/CMakeLists.txt sets it: an environment variable reaches the requirements pass too)
-        message(FATAL_ERROR "pocket-tank: a CrowPanel P4 build (CONFIG_POCKET_TANK_CROWP4) without firmware/crowp4's components - "
-                            "configure it with SDKCONFIG_DEFAULTS=\"sdkconfig.defaults;sdkconfig.crowp4\" (tools/flash_crowp4.sh) or PT_CROWP4=1")
-    endif()
+# the CrowPanel P4: its panel and its C6's hosted Wi-Fi (firmware/crowp4). Keyed on PT_CROWP4, which firmware/CMakeLists.txt
+# sets for that build: the requirements are worked out BEFORE the sdkconfig is read (no CONFIG_ there), as PT_P4_RADIO above
+if("$ENV{PT_CROWP4}" STREQUAL "1")
     list(APPEND REQ pt_crowp4_deps esp_lcd_ek79007 esp_hosted esp_wifi_remote)
+elseif(CONFIG_POCKET_TANK_CROWP4)
+    message(FATAL_ERROR "pocket-tank: a CrowPanel P4 build (CONFIG_POCKET_TANK_CROWP4) without firmware/crowp4's components - "
+                        "configure it with SDKCONFIG_DEFAULTS=\"sdkconfig.defaults;sdkconfig.crowp4\" (tools/flash_crowp4.sh) or PT_CROWP4=1")
 endif()
 idf_component_register(
     SRCS ${SRCS}
@@ -73,7 +75,7 @@ endif()
 # transaction calls wrapped (ESP-IDF build system, "wrapping functions"): the panic leaves its record, and every
 # transaction - ours and esp_lcd's touch drivers' - is counted by chip address and serialized by one lock
 # The pocket boards only, as the sources above
-if(NOT CONFIG_POCKET_TANK_P4)
+if(NOT CONFIG_POCKET_TANK_P4 AND NOT CONFIG_POCKET_TANK_CROWP4)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler"
         "-Wl,--wrap=i2c_master_transmit" "-Wl,--wrap=i2c_master_multi_buffer_transmit" "-Wl,--wrap=i2c_master_transmit_receive"
         "-Wl,--wrap=i2c_master_receive" "-Wl,--wrap=i2c_master_probe" "-Wl,--wrap=i2c_master_bus_add_device" "-Wl,--wrap=i2c_master_bus_rm_device")

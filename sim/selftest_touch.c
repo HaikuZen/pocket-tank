@@ -81,10 +81,10 @@ esp_err_t esp_lcd_touch_new_i2c_ft5x06(esp_lcd_panel_io_handle_t io, const esp_l
 esp_err_t esp_lcd_touch_new_i2c_gt911(esp_lcd_panel_io_handle_t io, const esp_lcd_touch_config_t *c, esp_lcd_touch_handle_t *tp) { (void)io; (void)c; *tp = &g_tp; return ESP_OK; }
 #endif
 esp_err_t esp_lcd_touch_read_data(esp_lcd_touch_handle_t tp) { (void)tp; return ESP_OK; }
-bool esp_lcd_touch_get_coordinates(esp_lcd_touch_handle_t tp, uint16_t *x, uint16_t *y, uint16_t *s, uint8_t *n, uint8_t max) {
-    (void)tp; (void)s; (void)max;
-    if (!g_down) { *n = 0; return false; }
-    x[0] = (uint16_t)g_rx; y[0] = (uint16_t)g_ry; *n = 1; return true;
+esp_err_t esp_lcd_touch_get_data(esp_lcd_touch_handle_t tp, esp_lcd_touch_point_data_t *d, uint8_t *n, uint8_t max) {
+    (void)tp; (void)max;
+    if (!g_down) { *n = 0; return ESP_OK; }
+    d[0].x = (uint16_t)g_rx; d[0].y = (uint16_t)g_ry; d[0].strength = 0; d[0].track_id = 0; *n = 1; return ESP_OK;
 }
 /* ---- the board: this world's ---- */
 #if defined(TANK_ROUND)

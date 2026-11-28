@@ -415,9 +415,10 @@ static bool panel_read(uint16_t *x, uint16_t *y) {
     if (s_cst) return cst9217_read(x, y);
     if (s_ft) return ft3168_read(x, y);
     if (!s_tp) return false;
-    uint16_t st[1]; uint8_t n = 0;
+    esp_lcd_touch_point_data_t pt[1]; uint8_t n = 0;
     esp_lcd_touch_read_data(s_tp);
-    if (!esp_lcd_touch_get_coordinates(s_tp, x, y, st, &n, 1) || n == 0) return false;
+    if (esp_lcd_touch_get_data(s_tp, pt, &n, 1) != ESP_OK || n == 0) return false;
+    *x = pt[0].x; *y = pt[0].y;
     s_seen_us = esp_timer_get_time();
     return true;
 }

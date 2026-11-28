@@ -109,6 +109,7 @@ static int64_t s_prof_copy;                     /* waiting on the GDMA copies */
                                                  * The CPU fill, 19 ms, is the cheapest way to feed the wire from PSRAM on this chip. */
 #define FL_PRELOAD 0                             /* EXPERIMENT 2026-10-23: the S3's data cache preload engine pulling the NEXT stripe's rows
                                                  * out of PSRAM while the CPU swaps this one: the fill went from 19 to 26 ms. No. */
+#if defined(TANK_WATCH) || defined(TANK_SQUARE)   /* only the watch's and the square's native_flush_dma copies by GDMA */
 static bool fl_copy_cb(async_memcpy_handle_t h, async_memcpy_event_t *e, void *arg);
 static bool fl_copy(void *dst, const void *src, size_t n) {   /* a stripe's rows out of PSRAM; n rounded up to the cache line (the frame's
                                                                * allocation is, so the last stripe's spill reads inside it) */
@@ -125,6 +126,7 @@ static bool fl_copy_cb(async_memcpy_handle_t h, async_memcpy_event_t *e, void *a
     xSemaphoreGiveFromISR(s_fl_copied, &hp);
     return hp == pdTRUE;
 }
+#endif
 static inline void fl_swap(uint32_t *o, int words) {        /* two px a word, in internal RAM */
     for (int x = 0; x < words; x++) { uint32_t v = o[x]; o[x] = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu); }
 }

@@ -14,6 +14,7 @@
 #include "esp_private/panic_internal.h"
 #include "esp_rom_sys.h"
 #include "esp_sleep.h"
+#include "esp_idf_version.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -67,7 +68,11 @@ void blackbox_boot_begin(void) {
     s_boot.reset = (uint8_t)esp_reset_reason();
     s_boot.rom0 = (uint8_t)esp_rom_get_reset_reason(0);
     s_boot.rom1 = (uint8_t)esp_rom_get_reset_reason(1);
+#if ESP_IDF_VERSION_MAJOR >= 6                      /* (IDF 6: a bitmap of causes; the record keeps one number, the lowest) */
+    { const uint32_t m = esp_sleep_get_wakeup_causes(); s_boot.wake = (uint8_t)(m ? __builtin_ctz(m) : ESP_SLEEP_WAKEUP_UNDEFINED); }
+#else
     s_boot.wake = (uint8_t)esp_sleep_get_wakeup_cause();
+#endif
     const esp_app_desc_t *d = esp_app_get_description();
     memcpy(&s_boot.build, d->app_elf_sha256, 4);
     const char *g = strstr(d->version, "-g");     /* the git describe's hash (or the version itself: a plain hash), else the release */

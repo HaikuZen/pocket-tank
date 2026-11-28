@@ -4,6 +4,7 @@ dependencies:
   espressif/esp_lcd_touch_ft5x06: "^1.1"
   espressif/esp_lcd_touch_cst816s: "^1.0"
   espressif/esp_lcd_touch_gt911: "^1.1"   # the Freenove FNK0115 and the CrowPanel P4
+  espressif/esp_lcd_touch: "^1.2"          # esp_lcd_touch_get_data (1.2); get_coordinates is deprecated
   # cJSON: IDF 6 dropped its built-in `json` component for this registry one (5.4 keeps its own)
   espressif/cjson:
     version: "^1.7"

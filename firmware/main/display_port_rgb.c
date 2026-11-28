@@ -103,6 +103,9 @@ void display_port_set_madctl(uint8_t v) { (void)v; }
 uint8_t display_port_madctl(void) { return 0; }
 bool display_port_panel_power_check(void) { return false; }
 uint32_t display_port_panel_heals(void) { return 0; }
+int  display_port_boot_reg90(void) { return -1; }   /* (the watch-dark work, 0.4.3: the watch's PMIC register; none here) */
+bool display_port_panel_up(void) { return s_panel != NULL; }
+bool display_port_board_back(void) { return false; }
 void display_port_panel_rail_test_off(void) {}
 /* no flush task: a flush of one of the panel's own buffers is a switch (display_port_flush), and a buffer is free to
    write once the refill has left it (display_port_direct_wait) - flush_wait means that */

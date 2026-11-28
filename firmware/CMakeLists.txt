@@ -78,7 +78,14 @@ project(pocket_tank)
 # rides on are compiled for size in the radio image only - the tank's own code keeps -O2 (CONFIG_COMPILER_OPTIMIZATION_PERF),
 # and every other image, the plain P4's too, is built as it was. Without this the radio image was 0x281000 B, 4 KB past
 # the 2.5 MB app slot (f3edd9db); the partition table stays, so an update can still deliver it.
+# The CrowPanel P4 (PT_CROWP4) carries the same hosted stack and hit the same wall at 0.4.3 (0x281000 B): its libraries are
+# built for size too and ESP-IDF's own INFO / DEBUG lines go (below), but the hosted stack keeps its log lines (the CrowPanel's
+# Wi-Fi is untried: the C6's version line is a first-flash check) - 0.4.3's image fits again
+set(PT_SIZE_LOGS OFF)
 if("$ENV{PT_P4_RADIO}" STREQUAL "1")
+    set(PT_SIZE_LOGS ON)
+endif()
+if("$ENV{PT_P4_RADIO}" STREQUAL "1" OR "$ENV{PT_CROWP4}" STREQUAL "1")
     idf_build_get_property(pt_comps BUILD_COMPONENTS)
     foreach(pt_c espressif__esp_hosted espressif__esp_wifi_remote espressif__eppp_link espressif__wifi_remote_over_eppp
                  espressif__esp_serial_slave_link esp_wifi wpa_supplicant lwip esp_netif)
@@ -87,7 +94,7 @@ if("$ENV{PT_P4_RADIO}" STREQUAL "1")
             get_target_property(pt_type ${pt_lib} TYPE)
             if(NOT pt_type STREQUAL "INTERFACE_LIBRARY")
                 target_compile_options(${pt_lib} PRIVATE -Os)
-                if(pt_c MATCHES "^espressif__")   # the hosted stack's own INFO / DEBUG lines are compiled out (their strings were 60 KB):
+                if(PT_SIZE_LOGS AND pt_c MATCHES "^espressif__")   # the hosted stack's own INFO / DEBUG lines are compiled out (their strings were 60 KB):
                     target_compile_definitions(${pt_lib} PRIVATE LOG_LOCAL_LEVEL=ESP_LOG_WARN)   # its warnings and errors still log
                 endif()
             endif()
@@ -110,7 +117,7 @@ if("$ENV{PT_P4_RADIO}" STREQUAL "1")
         # path: the SDIO host, the TLS library (the update's signature check), NVS, the event loop
         if(pt_t MATCHES "^(eh_|msg_codec$|esp_hosted_compat$|esp_wifi_remote_glue$|mbedcrypto$|mbedx509$|mbedtls$|__idf_(sdmmc|esp_driver_sdmmc|nvs_flash|esp_event)$)" AND (pt_type STREQUAL "STATIC_LIBRARY" OR pt_type STREQUAL "OBJECT_LIBRARY"))
             target_compile_options(${pt_t} PRIVATE -Os)
-            if(pt_t MATCHES "^(eh_|msg_codec$|esp_hosted_compat$|esp_wifi_remote_glue$)")
+            if(PT_SIZE_LOGS AND pt_t MATCHES "^(eh_|msg_codec$|esp_hosted_compat$|esp_wifi_remote_glue$)")
                 target_compile_definitions(${pt_t} PRIVATE LOG_LOCAL_LEVEL=ESP_LOG_WARN)
             endif()
             list(APPEND pt_done ${pt_t})
@@ -121,7 +128,7 @@ if("$ENV{PT_P4_RADIO}" STREQUAL "1")
     # strings: the boot's chatter); their warnings and errors still log. The tank's own components keep every line - main,
     # tankcore and llm: our tags, `state`, `radio report`, all the help page's tank check reads - and log itself is left be.
     foreach(pt_c ${pt_comps})
-        if(NOT pt_c MATCHES "^(main|tankcore|llm|log)$")
+        if(NOT pt_c MATCHES "^(main|tankcore|llm|log)$" AND (PT_SIZE_LOGS OR NOT pt_c MATCHES "^espressif__"))   # (the CrowPanel: ESP-IDF's own, not the hosted stack's)
             idf_component_get_property(pt_lib ${pt_c} COMPONENT_LIB)
             get_target_property(pt_type ${pt_lib} TYPE)
             if(NOT pt_type STREQUAL "INTERFACE_LIBRARY")

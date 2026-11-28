@@ -2225,7 +2225,7 @@ static void crab_fidget(tank_t *t, float dt) {
     } else if (r < 0.82f) t->cr_facing = (int8_t)-t->cr_facing;        /* it turns about */
     else { t->cr_fidget_kind = CR_FID_SETTLE; t->cr_fidget = CR_SETTLE_S; }
 }
-static float crab_walk_side(const tank_t *t);
+static float crab_walk_side(tank_t *t);
 bool octopus_in_piece(const tank_t *t, int item);   /* (below) the octopus is inside that piece's den, or partly */         /* (below, with the octopus: its walk's side, leaning away from the octopus) */
 static void crab_tick(tank_t *t, float dt) {
     if (!tank_crit_in(t, SD_ITEM_CRAB)) return;
@@ -2499,7 +2499,7 @@ static float rivals_gap(void) { const float w = OCTO_XHI - OCTO_XLO, g = 0.22f *
 float tank_rivals_gap(void) { return rivals_gap(); }
 /* the crab's walk's side: as it was (one draw, the same draw), but with the octopus out on the sand near it, AWAY from it on most
    draws. Nothing else of the crab's walk changes, and with no octopus nothing at all */
-static float crab_walk_side(const tank_t *t) {
+static float crab_walk_side(tank_t *t) {   /* (not const: its draw advances the tank's random state) */
     const float u = tank_randf(t, 0, 1);
     float side = u < 0.5f ? -1.0f : 1.0f;
     if (!g_no_apart && g_oc_owner == t && tank_crit_in(t, SD_ITEM_OCTOPUS) && octopus_inn() < 0.02f && fabsf(octopus_x() - t->cr_x) < 2.0f * rivals_gap())
