@@ -56,7 +56,7 @@ frame of float rounding in the spawning dance's length.
 the GT911 path in `touch_port_ft3168.c` (board_pins.h `GT_*`) and the UART0
 console. Two hidden options now carry what the FNK0115 had alone:
 `POCKET_TANK_PANEL_FBS` (the tank renders into the panel driver's own three
-frame buffers) and `POCKET_TANK_CONSOLE_UART0`.
+frame buffers) and `POCKET_TANK_CONSOLE_UART` (on by default for this board).
 
 ### The display port (`firmware/main/display_port_dsi.c`)
 
