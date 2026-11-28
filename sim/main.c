@@ -1915,6 +1915,34 @@ static int selftest_shelf_rename(void) {
     #undef RFAIL
 }
 
+/* --selftest-shelf-scrub (the SD CARD page, 11-28): shelf_scrub erases what is in free slots - another firmware's leftovers,
+ * a removed tank's snapshot - and never a tank's slot: the tank on the shelf keeps its save and snapshot over a restart */
+static int selftest_shelf_scrub(void) {
+    int w, h; render_shelf_thumb_size(&w, &h);
+    shelf_wipe(); shelf_reboot();
+    while (tank.n_fish < 4) tank_add_fish(&tank, 0, 1);
+    progression_save(&tank);
+    if (shelf_new(0, clock_port_now_unix()) != 0 || !shelf_put_up(0)) SFAIL("scrub: a second tank and the swap");
+    shelf_reboot();
+    int a = shelf_index_of(1);
+    if (a < 0 || !shelf_get(a)->save_len) SFAIL("scrub: tank 1 not on the shelf with its save");
+    const int slots = (int)(shelf_port_size() / SHELF_SLOT_SIZE);
+    static const uint8_t junk[64] = { 0x12, 0x34, 0x56, 0x78, 0 };
+    const uint32_t jo = (uint32_t)(slots - 1) * SHELF_SLOT_SIZE + 2 * 4096 + 100;   /* the last slot (free): mid-slot, as factory data lies */
+    if (!shelf_port_write(jo, junk, sizeof junk)) SFAIL("scrub: the junk write");
+    int n = shelf_scrub();
+    if (n != 1) SFAIL("scrub: %d sectors erased (want the junk's 1)", n);
+    uint8_t back[64]; shelf_port_read(jo, back, sizeof back);
+    for (int i = 0; i < 64; i++) if (back[i] != 0xff) SFAIL("scrub: the junk is still there");
+    if ((n = shelf_scrub()) != 0) SFAIL("scrub: a second pass erased %d", n);
+    shelf_reboot(); a = shelf_index_of(1);
+    static uint16_t th[200 * 200];
+    if (a < 0 || !shelf_get(a)->save_len || shelf_count() != 1) SFAIL("scrub: tank 1 lost its slot");
+    if (!shelf_thumb(a, th, sizeof th / 2) || memcmp(th, s_thumb, (size_t)w * h * 2)) SFAIL("scrub: tank 1's snapshot did not survive");
+    printf("selftest-shelf-scrub: a free slot's leftovers erased (1 sector), nothing more on a second pass; the shelved tank's save and snapshot kept\n");
+    printf("selftest-shelf-scrub: OK\n");
+    return 0;
+}
 static int selftest_shelf(void) {
     int w, h; render_shelf_thumb_size(&w, &h);
     /* 1. the first boot, a new tank, the first swap: the wallet and settings go with it */
@@ -7239,7 +7267,7 @@ static bool snav_near(int b, int px, int py) {           /* page px,py within a 
 }
 static int snav_box_of(int r) {
     return r == SET_TAP_UPDATES ? SET_BOX_UPDATES : r == SET_TAP_LINK ? SET_BOX_LINK : r == SET_TAP_CLOSE ? SET_BOX_CLOSE
-         : r == SET_TAP_ROTATE || r == SET_TAP_SCREEN ? SET_BOX_TILE : r == SET_TAP_GFX ? SET_BOX_GFX : -1;
+         : r == SET_TAP_ROTATE || r == SET_TAP_SCREEN ? SET_BOX_TILE : r == SET_TAP_GFX ? SET_BOX_GFX : r == SET_TAP_SD_PAGE ? SET_BOX_SD : -1;
 }
 static int snav_tap(int px, int py, int *v) {            /* a tap at page px,py through the page's own touch, as the ports feed it - */
     tank.clock += 1.0;                                    /* a second after the last (past a turn's wait) */
@@ -7253,8 +7281,8 @@ static void *gl_alloc64(size_t n);                     /* (below) */
 #endif
 static int selftest_settings_nav(void) {
     #define SNF(...) do { printf("FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
-    static const char *const NAME[SET_BOX_N] = { "UPDATES", "LINK", "CLOSE", TANK_WORN ? "SCREEN" : "ROTATION", "GRAPHICS" };
-    static const int WANT[SET_BOX_N] = { SET_TAP_UPDATES, SET_TAP_LINK, SET_TAP_CLOSE, TANK_WORN ? SET_TAP_SCREEN : SET_TAP_ROTATE, SET_TAP_GFX };
+    static const char *const NAME[SET_BOX_N + 1] = { "UPDATES", "LINK", "CLOSE", TANK_WORN ? "SCREEN" : "ROTATION", "GRAPHICS", "SD CARD" };
+    static const int WANT[SET_BOX_N + 1] = { SET_TAP_UPDATES, SET_TAP_LINK, SET_TAP_CLOSE, TANK_WORN ? SET_TAP_SCREEN : SET_TAP_ROTATE, SET_TAP_GFX, SET_TAP_SD_PAGE };
     static uint16_t fb[TANK_W * TANK_H], fb2[TANK_W * TANK_H];
     tank_init(&tank, 2026); tank_new_population(&tank); tank_ensure_ids(&tank);
     render_set_gfx_level(RENDER_GFX_HIGH);
@@ -7767,6 +7795,66 @@ static int selftest_settings_nav(void) {
     printf("selftest-settings-nav: OK\n");
     return 0;
     #undef SNF
+}
+/* --selftest-sd-page: THE SD CARD PAGE (PT_SD_CARD boards: the FNK0115 and the CrowPanel). The card square on the glass,
+ * between LINK and CLOSE and hit where drawn; it opens the face; EXPORT hands the platform its tap at once; IMPORT wants two
+ * taps (the first arms SURE?, which lapses after SDP_SURE_S); BACK comes home. Elsewhere: no card square, nothing reads it.
+ * --sd-page-shot <prefix>: the settings page with its card square and the face's pictures (_0settings, _1page, _2sure, _3note) */
+static int selftest_sd_page(const char *shot) {
+    #define SDF(...) do { printf("FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+    static uint16_t fb[TANK_W * TANK_H];
+    char path[512];
+    tank_init(&tank, 2026); tank_new_population(&tank); tank_ensure_ids(&tank);
+    render_settings_home();
+    int v = 0;
+#if PT_SD_CARD
+    int x, y, w, h; render_settings_box(SET_BOX_SD, &x, &y, &w, &h);
+    int lx, ly, lw, lh, cx, cy, cw, ch; render_settings_box(SET_BOX_LINK, &lx, &ly, &lw, &lh); render_settings_box(SET_BOX_CLOSE, &cx, &cy, &cw, &ch);
+    if (!(lx + lw < x && x + w < cx)) SDF("the card square (page x %d) is not between LINK (%d) and CLOSE (%d)", x, lx, cx);
+    const float fx[4] = { PG_X(x), PG_X(x + w), PG_X(x), PG_X(x + w) }, fy[4] = { PG_Y(y), PG_Y(y), PG_Y(y + h), PG_Y(y + h) };
+    for (int k = 0; k < 4; k++) if (!snav_on_glass(fx[k], fy[k], 4)) SDF("the card square's corner at %.0f,%.0f is off the glass", fx[k], fy[k]);
+    if (render_settings_tap(PG_X(x + w / 2), PG_Y(y + h / 2), &v) != SET_TAP_SD_PAGE) SDF("the card square does not read as the SD CARD page");
+    render_settings(&tank, fb, TANK_W, 60, 100);
+    if (shot) { snprintf(path, sizeof path, "%s_0settings.ppm", shot); write_ppm(path, fb); }
+    int r = snav_tap(x + w / 2, y + h / 2, &v);
+    if (r != SET_TAP_SD_PAGE || v != 1 || !render_sd_page()) SDF("the card square did not open the page (%d, %d)", r, v);
+    render_settings(&tank, fb, TANK_W, 60, 100);
+    if (shot) { snprintf(path, sizeof path, "%s_1page.ppm", shot); write_ppm(path, fb); }
+    for (int b = 0; b < SDP_BOX_N; b++) {
+        render_sd_page_box(b, &x, &y, &w, &h);
+        const float gx[4] = { PG_X(x), PG_X(x + w), PG_X(x), PG_X(x + w) }, gy[4] = { PG_Y(y), PG_Y(y), PG_Y(y + h), PG_Y(y + h) };
+        for (int k = 0; k < 4; k++) if (!snav_on_glass(gx[k], gy[k], 4)) SDF("SD page box %d: a corner off the glass", b);
+    }
+    render_sd_page_box(SDP_BOX_EXPORT, &x, &y, &w, &h);
+    r = snav_tap(x + w / 2, y + h / 2, &v); if (r != SET_TAP_SD_EXPORT) SDF("EXPORT tapped -> %d", r);
+    render_sd_page_box(SDP_BOX_IMPORT, &x, &y, &w, &h);
+    r = snav_tap(x + w / 2, y + h / 2, &v); if (r != SET_TAP_NONE || !render_sd_page_sure(&tank)) SDF("IMPORT's first tap did not arm it (%d)", r);
+    render_settings(&tank, fb, TANK_W, 60, 100);
+    if (shot) { snprintf(path, sizeof path, "%s_2sure.ppm", shot); write_ppm(path, fb); }
+    r = snav_tap(x + w / 2, y + h / 2, &v); if (r != SET_TAP_SD_IMPORT) SDF("IMPORT's second tap -> %d", r);
+    if (render_sd_page_sure(&tank)) SDF("IMPORT still armed after the import");
+    r = snav_tap(x + w / 2, y + h / 2, &v);                        /* arm again ... */
+    tank.clock += SDP_SURE_S + 0.5;                                /* ... and let it lapse */
+    if (render_sd_page_sure(&tank)) SDF("SURE? did not lapse after %.0f s", SDP_SURE_S);
+    r = snav_tap(x + w / 2, y + h / 2, &v); if (r != SET_TAP_NONE) SDF("a tap after SURE? lapsed imported (%d)", r);
+    render_sd_page_note("EXPORTED: 3 TANKS, 41 KEYS");
+    tank.clock += SDP_SURE_S + 0.5;
+    render_settings(&tank, fb, TANK_W, 60, 100);
+    if (shot) { snprintf(path, sizeof path, "%s_3note.ppm", shot); write_ppm(path, fb); }
+    render_sd_page_box(SDP_BOX_BACK, &x, &y, &w, &h);
+    r = snav_tap(x + w / 2, y + h / 2, &v); if (r != SET_TAP_SD_PAGE || v != 0 || render_sd_page()) SDF("BACK -> %d %d", r, v);
+    render_settings_home();
+    printf("selftest-sd-page: %dx%d - the card square between LINK and CLOSE, the page opens, EXPORT at one tap, IMPORT at two (SURE? lapses after %.0f s), BACK\n",
+           TANK_W, TANK_H, SDP_SURE_S);
+#else
+    (void)shot; (void)path; (void)fb;
+    for (int py = 0; py < TANK_H; py += 4) for (int px = 0; px < TANK_W; px += 4)
+        if (render_settings_tap(px, py, &v) == SET_TAP_SD_PAGE) SDF("no card slot here, but %d,%d reads the SD CARD page", px, py);
+    printf("selftest-sd-page: %dx%d - no card slot on this board: no card square, nothing reads it\n", TANK_W, TANK_H);
+#endif
+    printf("selftest-sd-page: OK\n");
+    return 0;
+    #undef SDF
 }
 /* --gfx-page-shot <prefix> (0.4.2): THE GRAPHICS PAGE's pictures for this board, through the page's own taps - the settings page with
  * the GRAPHICS door (HIGH, and saying LOW), the page with the VIGNETTE ON and OFF and with LOW chosen, and ONE MOMENT (the frame after a
@@ -25698,6 +25786,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-icons") == 0) return selftest_icons();
         if (strcmp(argv[a], "--selftest-vignette") == 0) return selftest_vignette();
         if (strcmp(argv[a], "--selftest-settings-nav") == 0) return selftest_settings_nav();
+        if (strcmp(argv[a], "--selftest-sd-page") == 0) return selftest_sd_page(NULL);
+        if (strcmp(argv[a], "--sd-page-shot") == 0 && a + 1 < argc) return selftest_sd_page(argv[a + 1]);
         if (strcmp(argv[a], "--selftest-nest") == 0) return selftest_nest();
         if (strcmp(argv[a], "--fluid") == 0 && a + 1 < argc) return fluid(argv[a + 1]);
         if (strcmp(argv[a], "--clip") == 0 && a + 1 < argc)
@@ -25770,6 +25860,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "--selftest-sleep") == 0) return selftest_sleep();
         if (strcmp(argv[a], "--selftest-jelly-shelf") == 0) return selftest_jelly_shelf();
         if (strcmp(argv[a], "--selftest-shelf") == 0) return selftest_shelf();
+        if (strcmp(argv[a], "--selftest-shelf-scrub") == 0) return selftest_shelf_scrub();
         if (strcmp(argv[a], "--selftest-shelf-safe") == 0) return selftest_shelf_safe();
         if (strcmp(argv[a], "--selftest-power-swap-noclock") == 0) return selftest_power_swap_noclock();
         if (strcmp(argv[a], "--selftest-shelf-away") == 0) return selftest_shelf_away();
@@ -26032,6 +26123,10 @@ int main(int argc, char **argv) {
             else if (sim_setting_save(r, v)) { if (r == SET_TAP_GFX) printf("graphics: quality %s (saved)\n", render_gfx_name()); else printf("graphics: vignette %s (saved)\n", v ? "ON" : "OFF"); }
             else if (r == SET_TAP_GFX_PAGE) printf(v ? "settings: the GRAPHICS page\n" : "graphics: BACK -> settings\n");
             else if (r == SET_TAP_LINK) printf("settings: LINK (link mode is the boards')\n");
+            else if (r == SET_TAP_SD_PAGE) printf(v ? "settings: the SD CARD page\n" : "sd card: BACK -> settings\n");
+            else if (r == SET_TAP_SD_EXPORT || r == SET_TAP_SD_IMPORT) {   /* the boards save, restart and use the card at boot (sd_backup.c) */
+                printf("sd card: %s (the board would save and restart)\n", r == SET_TAP_SD_EXPORT ? "EXPORT" : "IMPORT");
+                render_sd_page_note(r == SET_TAP_SD_EXPORT ? "SIM: NO CARD TO WRITE" : "SIM: NO CARD TO READ"); }
         } else if (updates_view && !confirm_view) {              /* the UPDATES page: CHECK, FORGET, CLOSE */
             int r = updates_page_touch((float)mx, (float)my, mpress, (int64_t)SDL_GetTicks() * 1000);
             if (r == UPD_TAP_CLOSE) { updates_view = false; settings_view = true; render_settings_home(); render_settings_from_updates(&tank); ms_back = true; }   /* back to the settings page */

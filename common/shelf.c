@@ -190,6 +190,23 @@ static void drop(int i) { s_t[i] = s_t[--s_n]; }
    the journal stands, so the next boot tries again - until then nothing on the shelf is written (a free-looking slot may
    hold the tank that left) */
 static bool s_stuck;
+int shelf_scrub(void) {
+    if (!s_booted || s_stuck || !s_x || !shelf_tidy()) return -1;
+    int n = 0;
+    for (int k = 0; k < s_slots; k++) {
+        if (slot_used(k)) continue;
+        for (uint32_t o = slot_off(k); o < slot_off(k) + SHELF_SLOT_SIZE; o += 4096) {
+            uint8_t *b = s_x->sec; bool blank = shelf_port_read(o, b, 4096);
+            for (uint32_t i = 0; blank && i < 4096; i++) blank = b[i] == 0xff;
+            if (blank) continue;
+            if (!shelf_port_erase(o, 4096)) return -1;
+            n++;
+            if (shelf_busy) shelf_busy();
+        }
+    }
+    if (n) printf("shelf: %d sectors of free slots held old data - erased\n", n);
+    return n;
+}
 /* a tank onto the glass (a swap's steps 3-4): its save into NVS (len 0: none - a fresh tank), its own blobs from its slot
    `slot`, and - h not NULL - the frame's `now`. False = a write failed: `now` as it was, *touched = NVS had already
    changed (the save on the glass may no longer be the old tank's) */

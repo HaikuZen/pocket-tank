@@ -79,10 +79,11 @@ project(pocket_tank)
 # and every other image, the plain P4's too, is built as it was. Without this the radio image was 0x281000 B, 4 KB past
 # the 2.5 MB app slot (f3edd9db); the partition table stays, so an update can still deliver it.
 # The CrowPanel P4 (PT_CROWP4) carries the same hosted stack and hit the same wall at 0.4.3 (0x281000 B): its libraries are
-# built for size too and ESP-IDF's own INFO / DEBUG lines go (below), but the hosted stack keeps its log lines (the CrowPanel's
-# Wi-Fi is untried: the C6's version line is a first-flash check) - 0.4.3's image fits again
+# built for size too and ESP-IDF's own INFO / DEBUG lines go (below). Until its SD CARD page (sd_backup.c) the hosted stack
+# kept its own log lines there (the Wi-Fi was untried: the C6's version line was a first-flash check); its Wi-Fi joined on
+# the bench (2026-11-28), and FAT + SDMMC wanted the room, so they go as the radio image's do - warnings and errors still log
 set(PT_SIZE_LOGS OFF)
-if("$ENV{PT_P4_RADIO}" STREQUAL "1")
+if("$ENV{PT_P4_RADIO}" STREQUAL "1" OR "$ENV{PT_CROWP4}" STREQUAL "1")
     set(PT_SIZE_LOGS ON)
 endif()
 if("$ENV{PT_P4_RADIO}" STREQUAL "1" OR "$ENV{PT_CROWP4}" STREQUAL "1")
@@ -115,7 +116,7 @@ if("$ENV{PT_P4_RADIO}" STREQUAL "1" OR "$ENV{PT_CROWP4}" STREQUAL "1")
         get_target_property(pt_type ${pt_t} TYPE)
         # the hosted stack's libraries (eh_*, its message codec), and what only it and the updates use, none on the frame's
         # path: the SDIO host, the TLS library (the update's signature check), NVS, the event loop
-        if(pt_t MATCHES "^(eh_|msg_codec$|esp_hosted_compat$|esp_wifi_remote_glue$|mbedcrypto$|mbedx509$|mbedtls$|__idf_(sdmmc|esp_driver_sdmmc|nvs_flash|esp_event)$)" AND (pt_type STREQUAL "STATIC_LIBRARY" OR pt_type STREQUAL "OBJECT_LIBRARY"))
+        if(pt_t MATCHES "^(eh_|msg_codec$|esp_hosted_compat$|esp_wifi_remote_glue$|mbedcrypto$|mbedx509$|mbedtls$|__idf_(sdmmc|esp_driver_sdmmc|nvs_flash|esp_event|fatfs|vfs)$)" AND (pt_type STREQUAL "STATIC_LIBRARY" OR pt_type STREQUAL "OBJECT_LIBRARY"))
             target_compile_options(${pt_t} PRIVATE -Os)
             if(PT_SIZE_LOGS AND pt_t MATCHES "^(eh_|msg_codec$|esp_hosted_compat$|esp_wifi_remote_glue$)")
                 target_compile_definitions(${pt_t} PRIVATE LOG_LOCAL_LEVEL=ESP_LOG_WARN)
@@ -123,6 +124,19 @@ if("$ENV{PT_P4_RADIO}" STREQUAL "1" OR "$ENV{PT_CROWP4}" STREQUAL "1")
             list(APPEND pt_done ${pt_t})
         endif()
     endforeach()
+    if("$ENV{PT_CROWP4}" STREQUAL "1")   # (the CrowPanel's SD CARD page, sd_backup.c: its FAT and SDMMC drivers took the last 4 KB - the update's
+                                         #  HTTP client and its transport, never on the frame's path, built for size too)
+        foreach(pt_c esp_http_client esp-tls tcp_transport http_parser esp_https_ota app_update)
+            if(pt_c IN_LIST pt_comps)
+                idf_component_get_property(pt_lib ${pt_c} COMPONENT_LIB)
+                get_target_property(pt_type ${pt_lib} TYPE)
+                if(NOT pt_type STREQUAL "INTERFACE_LIBRARY")
+                    target_compile_options(${pt_lib} PRIVATE -Os)
+                    list(APPEND pt_done ${pt_lib})
+                endif()
+            endif()
+        endforeach()
+    endif()
     message(STATUS "pocket-tank: the radio's libraries built for size: ${pt_done}")
     # (0.4.3, 11-24, Strato approved) ESP-IDF's own INFO / DEBUG lines are compiled out of the radio image too (~6 KB of
     # strings: the boot's chatter); their warnings and errors still log. The tank's own components keep every line - main,

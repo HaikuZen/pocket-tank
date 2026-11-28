@@ -23,6 +23,13 @@ endif()
 set_source_files_properties("${COMMON}/progression.c" "${COMMON}/advanced.c" "${COMMON}/shelf.c" "${COMMON}/passport.c"
     "${COMMON}/link.c" "${COMMON}/tank_link.c" "${COMMON}/collection.c" "${COMMON}/gift.c" "${COMMON}/sdgift.c" "${COMMON}/swap.c"
     PROPERTIES COMPILE_OPTIONS "-Os")
+# THE CROWPANEL P4's ROOM (its SD CARD page, sd_backup.c: FAT and SDMMC took ~50 KB the slot did not have): on that board
+# only, the first-run setup flow, the updates page, the Wi-Fi list, the boot show and the notices are compiled for size
+# too - pages, not the tank's frame, and the P4 at 360 MHz has the time to spare. The pocket boards keep -O2 there.
+if(CONFIG_POCKET_TANK_CROWP4)
+    set_source_files_properties("${COMMON}/setup.c" "${COMMON}/update.c" "${COMMON}/wifi_nets.c" "${COMMON}/boot_show.c" "${COMMON}/notice.c"
+        PROPERTIES COMPILE_OPTIONS "-Os;-Wno-format-truncation")   # (-Os reads update.c's snprintf bounds more warily: no new truncation, the same buffers)
+endif()
 # the world's shape is compiled in (common/tank.h): the bowl for the round board.
 # PUBLIC: every component that sees tank.h must see the same world.
 if(CONFIG_POCKET_TANK_ROUND)

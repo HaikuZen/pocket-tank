@@ -12,10 +12,10 @@ elseif(CONFIG_POCKET_TANK_NO_RADIO)   # the P4 without: every network ask refuse
 else()
     list(APPEND SRCS net_port_esp.c link_spike.c link_port_espnow.c)
 endif()
-if(CONFIG_POCKET_TANK_FNK0115)                 # the Freenove FNK0115's RGB panel (its I2C bus too)
-    list(APPEND SRCS display_port_rgb.c)
-elseif(CONFIG_POCKET_TANK_CROWP4)              # the CrowPanel P4's MIPI-DSI panel (its I2C bus too)
-    list(APPEND SRCS display_port_dsi.c esp_now_absent.c)   # (no ESP-NOW over the C6: the tank link stays off)
+if(CONFIG_POCKET_TANK_FNK0115)                 # the Freenove FNK0115's RGB panel (its I2C bus too); its SD slot (the SD CARD page, sd_backup.h)
+    list(APPEND SRCS display_port_rgb.c sd_backup.c)
+elseif(CONFIG_POCKET_TANK_CROWP4)              # the CrowPanel P4's MIPI-DSI panel (its I2C bus too); its SD slot
+    list(APPEND SRCS display_port_dsi.c esp_now_absent.c sd_backup.c)   # (no ESP-NOW over the C6: the tank link stays off)
 elseif(CONFIG_POCKET_TANK_DISPLAY_SH8601)
     list(APPEND SRCS display_port_sh8601.c)
 elseif(CONFIG_POCKET_TANK_DISPLAY_JD9365)   # the P4's DSI panel (its own target: the component below is built there only)
@@ -40,7 +40,7 @@ else()
     set(PT_JSON json)
 endif()
 set(REQ tankcore llm esp_partition spi_flash esp_timer esp_driver_spi esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_usb_serial_jtag esp_driver_uart esp_driver_ledc esp_lcd nvs_flash esp_app_format
-        esp_wifi esp_netif esp_event esp_http_client esp_https_ota app_update ${PT_JSON} mbedtls bootloader_support fatfs sdmmc esp_driver_sdspi ${PT_IDF6_REQ})
+        esp_wifi esp_netif esp_event esp_http_client esp_https_ota app_update ${PT_JSON} mbedtls bootloader_support fatfs sdmmc esp_driver_sdspi esp_driver_sdmmc ${PT_IDF6_REQ})
 if(IDF_TARGET STREQUAL "esp32p4")   # the home tank: the PPA scales its frame, LEDC dims its backlight, UART0 is its console
     list(APPEND REQ esp_driver_ppa esp_driver_ledc esp_driver_uart esp_mm)
 endif()
@@ -63,7 +63,10 @@ idf_component_register(
 )
 # THE APP'S ROOM (0.4.2): the serial console, the battery log, the update page's mode, the Wi-Fi port and the tank
 # link's device side never draw a frame or run the model: compiled for size (tankcore's CMakeLists has the shared ones)
-set_source_files_properties(director.c batlog.c update_mode.c net_port_esp.c link_dev.c blackbox.c blackbox_ring.c PROPERTIES COMPILE_OPTIONS "-Os")
+set_source_files_properties(director.c batlog.c update_mode.c net_port_esp.c link_dev.c blackbox.c blackbox_ring.c sd_backup.c PROPERTIES COMPILE_OPTIONS "-Os")
+if(CONFIG_POCKET_TANK_CROWP4)   # (the CrowPanel's room for its SD CARD page, as tankcore's: the touch port's pages and the battery port, which finds no PMIC there)
+    set_source_files_properties(touch_port_ft3168.c battery_port_axp2101.c PROPERTIES COMPILE_OPTIONS "-Os")
+endif()
 # the board marker (net_port_esp.c, version.h PT_BOARD_MARKER_OFFSET): nothing
 # references it - the download reads it back from flash - so it is kept by name
 # or --gc-sections drops it (ESP-IDF's "custom structure" recipe, app_image_format)

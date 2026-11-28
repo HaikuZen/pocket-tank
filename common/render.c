@@ -636,6 +636,9 @@ static uint8_t s_gfx_down;                       /* the device setting, steps do
 static uint8_t g_gl_lv;                          /* ... as the loop and the frames draw it */
 /* (THE GRAPHICS PAGE, the settings section: its state is here for render_gfx_settle, beside the loop's bakes) */
 static bool   s_gfxp;                            /* the settings page shows its GRAPHICS face */
+static bool   s_sdp;                             /* ... its SD CARD face (PT_SD_CARD boards) */
+static char   s_sd_note[48];                     /* the SD CARD face's news line (the platform's: render_sd_page_note) */
+static bool   s_sd_sure; static double s_sd_sure_at;   /* IMPORT armed (SURE?) at the tank's clock */
 static bool   s_gfx_busy, s_gfx_busy_seen;       /* a bake is owed for the tank as it is (a change made on the page, or one found under way when the page
                                                     opened): true until that bake is done, wherever the keeper is; ONE MOMENT has been drawn */
 static bool   s_gfx_day;                         /* ... and the DAY's loop is owed too: the change was made with the light off (gfx_settle bakes it first) */
@@ -15886,7 +15889,10 @@ void render_set_gfx_level(int level) { s_gfx_down = (uint8_t)(level >= RENDER_GF
 bool render_gfx_low(void) { return s_gfx_down == GFX_LOW_DOWN; }
 const char *render_gfx_name(void) { return s_gfx_down == GFX_LOW_DOWN ? "LOW" : s_gfx_down == GFX_MEDIUM_DOWN ? "MEDIUM" : "HIGH"; }
 void render_settings_box(int which, int *x, int *y, int *w, int *h) {
-    if (which >= SET_BOX_UPDATES && which <= SET_BOX_CLOSE) { *x = SET_NAV_X(which); *y = SET_NAV_Y; *w = *h = SET_NAV_SQ; return; }
+    if (which == SET_BOX_UPDATES || which == SET_BOX_LINK || which == SET_BOX_CLOSE || (PT_SD_CARD && which == SET_BOX_SD)) {
+        const int slot = which == SET_BOX_CLOSE ? SET_NAV_N - 1 : which == SET_BOX_SD ? 2 : which;   /* (the card between LINK and CLOSE) */
+        *x = SET_NAV_X(slot); *y = SET_NAV_Y; *w = *h = SET_NAV_SQ; return;
+    }
     *x = which == SET_BOX_GFX ? SET_TILE_X1 : SET_TILE_X0; *y = SET_SEG_Y(SET_ROW5_Y); *w = SET_TILE_W; *h = SET_SEG_H;
 }
 static void set_gfx_icon(ctx_t *c, int x, int cy, int level, uint32_t rgb) {
@@ -15931,7 +15937,7 @@ static const char *const GFXP_Q[3] = { "LOW", "MEDIUM", "HIGH" };
 bool render_gfx_page(void) { return s_gfxp; }
 bool render_gfx_busy(void) { return s_gfx_busy || s_gfx_day; }           /* a bake is owed (render_gfx_settle is worth calling) */
 bool render_gfx_waiting(void) { return (s_gfx_busy || s_gfx_day) && !s_gfx_gaveup; }   /* ... and ONE MOMENT says so */
-void render_settings_home(void) { s_gfxp = false; }                      /* (a bake owed stays owed: it ends when it is done) */
+void render_settings_home(void) { s_gfxp = false; s_sdp = false; s_sd_sure = false; }                      /* (a bake owed stays owed: it ends when it is done) */
 void render_gfx_page_show(bool on) { s_gfxp = on; if (on) { s_gfx_gaveup = false; s_gfx_busy_seen = false; } }   /* (the director, the tests: the face, with no tap) */
 void render_gfx_owe(const tank_t *t) { s_gfx_busy = true; s_gfx_day = t->night; s_gfx_gaveup = false; s_gfx_busy_seen = false; s_gfx_busy_at = t->clock; }   /* a change made on the page (its tap; the director's gfx / vignette with the page up): its bake is owed */
 void render_debug_gfx_idle(void) { s_gfx_busy = s_gfx_day = s_gfx_gaveup = false; }   /* (the tests: nothing owed) */
@@ -15948,9 +15954,62 @@ static void gfx_page_draw(ctx_t *c) {
     if (render_gfx_waiting()) { draw_text(c, (PAGE_W - text_w("ONE MOMENT", 2)) / 2, GFXP_NOTE_Y, 2, 0xffffff, "ONE MOMENT"); s_gfx_busy_seen = true; }
     button(c, GFXP_BACK_X, SET_NAV_Y, GFXP_BACK_W, SET_NAV_SQ, 0x1c2f36, MSP_TEAL, "BACK", 2);
 }
+/* ---- THE SD CARD PAGE (PT_SD_CARD, render.h): the settings page's third face - the foot's card square opens it, its BACK
+ * (the GRAPHICS page's box) returns. Two wide buttons across the rows' span: EXPORT TO CARD, IMPORT FROM CARD (the first tap
+ * arms it - filled, SURE? TAP AGAIN - for SDP_SURE_S; the second imports); the platform's news line under them, what the card
+ * keeps and what it doesn't in small letters. */
+#define SDP_BTN_X     SET_LABEL_X
+#define SDP_BTN_W     (SET_SEG_X + SET_SPAN_W - SET_LABEL_X)
+#define SDP_NOTE_Y    SET_ROW3_Y
+#define SDP_INFO_Y    (SET_ROW4_Y + 4)
+bool render_sd_page(void) { return s_sdp; }
+void render_sd_page_show(bool on) { s_sdp = on; s_sd_sure = false; if (on) s_gfxp = false; }
+void render_sd_page_note(const char *line) { snprintf(s_sd_note, sizeof s_sd_note, "%s", line ? line : ""); }
+bool render_sd_page_sure(const tank_t *t) {
+    if (s_sd_sure && (t->clock < s_sd_sure_at || t->clock - s_sd_sure_at >= SDP_SURE_S)) s_sd_sure = false;   /* (a clock gone back: disarmed) */
+    return s_sd_sure;
+}
+void render_sd_page_box(int which, int *x, int *y, int *w, int *h) {
+    if (which == SDP_BOX_BACK) { render_gfx_page_box(GFXP_BOX_BACK, x, y, w, h); return; }
+    *x = SDP_BTN_X; *y = SET_SEG_Y(which == SDP_BOX_EXPORT ? SET_ROW1_Y : SET_ROW2_Y); *w = SDP_BTN_W; *h = SET_SEG_H;
+}
+static void sd_card_glyph(ctx_t *c, int x, int y, uint32_t rgb) {   /* a card, its corner cut, four contacts: 20 x 26 at x,y */
+    rect_fill(c, x + 7, y, 13, 2, rgb); rect_fill(c, x, y + 7, 2, 19, rgb); rect_fill(c, x + 18, y, 2, 26, rgb); rect_fill(c, x, y + 24, 20, 2, rgb);
+    for (int i = 0; i < 7; i++) rect_fill(c, x + 7 - i - 1, y + i, 2, 2, rgb);                       /* the cut corner */
+    for (int i = 0; i < 4; i++) rect_fill(c, x + 5 + i * 3, y + 4, 2, 6, rgb);                       /* the contacts */
+}
+static void sd_page_draw(ctx_t *c, const tank_t *t) {
+    rect_fill(c, -PAGE_X, -PAGE_Y, TANK_W, TANK_H, MSP_INK);
+    draw_text(c, (PAGE_W - text_w("SD CARD", 3)) / 2, SET_TITLE_Y, 3, 0xffffff, "SD CARD");
+    int x, y, w, h;
+    render_sd_page_box(SDP_BOX_EXPORT, &x, &y, &w, &h);
+    button(c, x, y, w, h, 0x1c2f36, MSP_TEAL, "EXPORT TO CARD", 2);
+    render_sd_page_box(SDP_BOX_IMPORT, &x, &y, &w, &h);
+    if (render_sd_page_sure(t)) {                 /* armed: filled, ink letters (fill and word, never hue alone) */
+        button(c, x, y, w, h, MSP_TEAL, MSP_TEAL, "", 2);
+        draw_text(c, x + (w - text_w("SURE? TAP AGAIN", 2)) / 2, y + (h - 14) / 2, 2, MSP_INK, "SURE? TAP AGAIN");
+    } else button(c, x, y, w, h, 0x1c2f36, MSP_TEAL, "IMPORT FROM CARD", 2);
+    if (s_sd_note[0]) draw_text(c, (PAGE_W - text_w(s_sd_note, 2)) / 2, SDP_NOTE_Y, 2, 0xffffff, s_sd_note);
+    static const char *const INFO[3] = { "THE TANKS, THE SHELF, THE BOOK AND THE SETTINGS.", "WI-FI NETWORKS STAY ON THE BOARD.",
+                                         "THE BOARD RESTARTS TO USE THE CARD." };
+    for (int i = 0; i < 3; i++) draw_text_8px(c, (PAGE_W - ((int)strlen(INFO[i]) * 6 - 1)) / 2, SDP_INFO_Y + i * 14, MSP_QUIET, INFO[i]);
+    render_gfx_page_box(GFXP_BOX_BACK, &x, &y, &w, &h);
+    button(c, x, y, w, h, 0x1c2f36, MSP_TEAL, "BACK", 2);
+}
+/* its hit test: each button's band from 12 above it down to the next one's (fingers report low), 12 out to each side;
+ * BACK as the GRAPHICS page's */
+int render_sd_page_tap(float x, float y) {
+    int v; if (render_gfx_page_tap(x, y, &v) == SET_TAP_GFX_PAGE) return SET_TAP_SD_PAGE;
+    x -= PAGE_X; y -= PAGE_Y;
+    if (x < SDP_BTN_X - 12 || x >= SDP_BTN_X + SDP_BTN_W + 12) return SET_TAP_NONE;
+    if (y >= SET_SEG_Y(SET_ROW1_Y) - 12 && y < SET_SEG_Y(SET_ROW2_Y) - 12) return SET_TAP_SD_EXPORT;
+    if (y >= SET_SEG_Y(SET_ROW2_Y) - 12 && y < SET_SEG_Y(SET_ROW2_Y) + SET_SEG_H + 12) return SET_TAP_SD_IMPORT;
+    return SET_TAP_NONE;
+}
 void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, int volume) {
     ctx_t c = ctx_page(fb, stride);
     if (s_gfxp) { gfx_page_draw(&c); return; }   /* its GRAPHICS face */
+    if (s_sdp) { sd_page_draw(&c, t); return; }  /* its SD CARD face */
     rect_fill(&c, -PAGE_X, -PAGE_Y, TANK_W, TANK_H, MSP_INK);
     draw_text(&c, (PAGE_W - text_w("SETTINGS", 3)) / 2, SET_TITLE_Y, 3, 0xffffff, "SETTINGS");
     set_slider(&c, SET_ROW1_Y, "BRIGHTNESS", SET_BRT_MIN, bright_pct);
@@ -15997,6 +16056,7 @@ void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, 
             fs_button(&c, x, y);
             blit_icon(&c, x + (w - NAV[i]->w) / 2, y + (h - NAV[i]->h) / 2, NAV[i], 255);
         }
+        if (PT_SD_CARD) { int x, y, w, h; render_settings_box(SET_BOX_SD, &x, &y, &w, &h); fs_button(&c, x, y); sd_card_glyph(&c, x + (w - 20) / 2, y + (h - 26) / 2, MSP_TEAL); }
     }
 }
 static int set_segment(float x, int n) {
@@ -16015,9 +16075,9 @@ int render_settings_tap(float x, float y, int *value) {
     *value = 0;
     if (y >= SET_NAV_HIT_Y1) return SET_TAP_NONE;   /* (under the foot: the version caption) */
     if (y >= SET_NAV_HIT_Y0) {                   /* THE FOOT (0.4.2): UPDATES | LINK | CLOSE, each to half the gap */
-        static const int NAV[3] = { SET_TAP_UPDATES, SET_TAP_LINK, SET_TAP_CLOSE };
-        for (int i = 0; i < 3; i++) {
-            int bx, by, bw, bh; render_settings_box(SET_BOX_UPDATES + i, &bx, &by, &bw, &bh);
+        static const int NAV[4] = { SET_TAP_UPDATES, SET_TAP_LINK, SET_TAP_CLOSE, SET_TAP_SD_PAGE };
+        for (int i = 0; i < 3 + PT_SD_CARD; i++) {
+            int bx, by, bw, bh; render_settings_box(i == 3 ? SET_BOX_SD : SET_BOX_UPDATES + i, &bx, &by, &bw, &bh);
             if (x >= bx - SET_NAV_GAP / 2 && x < bx + bw + SET_NAV_GAP / 2) return NAV[i];
         }
         return SET_TAP_NONE;
@@ -16056,6 +16116,7 @@ int render_gfx_page_tap(float x, float y, int *value) {
     }
     return SET_TAP_NONE;
 }
+#define SDP_HIT 300                              /* (a press on the SD CARD page, in s_set_hit: SDP_HIT + what) */
 #define GFXP_HIT 200                             /* (a press on the GRAPHICS page, in s_set_hit: GFXP_HIT + what * 8 + value - never a settings row's) */
 static int gfxp_hit(float x, float y) { int v = 0; const int r = render_gfx_page_tap(x, y, &v); return r ? GFXP_HIT + r * 8 + v : SET_TAP_NONE; }
 static bool s_set_down; static float s_set_px, s_set_py; static int s_set_hit, s_set_hv;   /* render_settings_touch's press in hand */
@@ -16094,7 +16155,7 @@ int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
     if (down && !s_set_down) {                                  /* press */
         s_set_px = x; s_set_py = y;
         s_set_hit = s_set_turn_on && hold_spent_at(&s_set_turn_at, t->clock, t->clock, SET_TURN_WAIT_S)
-                  ? SET_TAP_NONE : s_gfxp ? gfxp_hit(x, y) : set_updback_spent(t, x, y) ? SET_TAP_NONE   /* (where the UPDATES page's BACK just was: spent) */
+                  ? SET_TAP_NONE : s_gfxp ? gfxp_hit(x, y) : s_sdp ? (render_sd_page_tap(x, y) ? SDP_HIT + render_sd_page_tap(x, y) : SET_TAP_NONE) : set_updback_spent(t, x, y) ? SET_TAP_NONE   /* (where the UPDATES page's BACK just was: spent) */
                   : render_settings_tap(x, y, &s_set_hv);   /* (the page just turned - or changed its face: spent) */
         if (s_set_hit == SET_TAP_BRIGHT || s_set_hit == SET_TAP_VOLUME) {   /* a slider: the knob jumps to the finger */
             r = s_set_hit == SET_TAP_BRIGHT ? SET_TAP_BRIGHT_LIVE : SET_TAP_VOLUME_LIVE; *value = s_set_hv;
@@ -16105,6 +16166,19 @@ int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
         if (v != s_set_hv) { s_set_hv = v; r = brt ? SET_TAP_BRIGHT_LIVE : SET_TAP_VOLUME_LIVE; *value = v; }
     } else if (!down && s_set_down && (s_set_hit == SET_TAP_BRIGHT || s_set_hit == SET_TAP_VOLUME)) {   /* let go: the last step it showed is the setting */
         r = s_set_hit; *value = s_set_hv;
+    } else if (!down && s_set_down && s_sdp) {                  /* THE SD CARD PAGE: a tap, if it stayed on what it pressed */
+        const int what = render_sd_page_tap(x, y);
+        float dx = x - s_set_px, dy = y - s_set_py;
+        if (what && SDP_HIT + what == s_set_hit && dx * dx + dy * dy < 24 * 24) {
+            if (what == SET_TAP_SD_PAGE) {                     /* BACK: the settings page again (and what stands there takes no press for a moment) */
+                s_sdp = false; s_sd_sure = false; s_set_turn_at = t->clock; s_set_turn_on = true;
+                r = SET_TAP_SD_PAGE; *value = 0;
+            } else if (what == SET_TAP_SD_EXPORT) { s_sd_sure = false; r = SET_TAP_SD_EXPORT; }
+            else if (what == SET_TAP_SD_IMPORT) {              /* the first tap arms it; the second, within SDP_SURE_S, is the import */
+                if (render_sd_page_sure(t)) { s_sd_sure = false; r = SET_TAP_SD_IMPORT; }
+                else { s_sd_sure = true; s_sd_sure_at = t->clock; tank_emit(TEV_WHEEL_TICK, -1); }
+            }
+        }
     } else if (!down && s_set_down && s_gfxp) {                 /* THE GRAPHICS PAGE: a tap, if it stayed on what it pressed */
         int v = 0; const int h = gfxp_hit(x, y), what = render_gfx_page_tap(x, y, &v);
         float dx = x - s_set_px, dy = y - s_set_py;
@@ -16158,6 +16232,9 @@ int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
                                                                   says it - a loop patching after a nibble, or not planned yet, is not this page's
                                                                   (the second review: a keeper who opens the page and touches nothing never sees it) */
                 r = SET_TAP_GFX_PAGE; *value = 1;
+            } else if (h == SET_TAP_SD_PAGE) {                 /* the card square: the SD CARD face, no press there for a moment */
+                s_sdp = true; s_sd_sure = false; s_set_turn_at = t->clock; s_set_turn_on = true;
+                r = SET_TAP_SD_PAGE; *value = 1;
             } else if (h == SET_TAP_CLOSE || h == SET_TAP_UPDATES || h == SET_TAP_LINK) { r = h; *value = v; }
         }
     }

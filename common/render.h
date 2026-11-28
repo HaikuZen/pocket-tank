@@ -741,12 +741,35 @@ enum { SET_TAP_NONE = 0, SET_TAP_CLOSE = 1, SET_TAP_BRIGHT = 2, SET_TAP_VOLUME =
                                       (render_vignette) - the platform saves it as a DEVICE setting ("vigoff" = !value) */
        SET_TAP_GFX_PAGE = 16,      /* the GRAPHICS tile opened its page (*value 1) or the page's BACK came back (*value 0): the
                                       settings page is still the one up - nothing for the platform to do but say so */
-       SET_TAP_GFX = 14 };         /* the GRAPHICS page's QUALITY row (0.4.2; the tile itself until the page): the setting already changed (render_gfx_level;
+       SET_TAP_GFX = 14,           /* the GRAPHICS page's QUALITY row (0.4.2; the tile itself until the page): the setting already changed (render_gfx_level;
                                       the drawing takes it up at the next frame); *value = the level now - the platform saves it as a DEVICE setting */
+       SET_TAP_SD_PAGE = 17,       /* THE SD CARD PAGE (PT_SD_CARD boards): the foot's card square opened it (*value 1) or its BACK came back (*value 0) */
+       SET_TAP_SD_EXPORT = 18,     /* ... EXPORT TO CARD: the platform saves the tank and restarts; the boot writes the board to the card */
+       SET_TAP_SD_IMPORT = 19 };   /* ... IMPORT FROM CARD, tapped twice (SURE?): the platform saves, restarts; the boot reads the card back */
 /* the settings page's foot buttons and tiles, where they are drawn (PAGE coordinates) */
 enum { SET_BOX_UPDATES = 0, SET_BOX_LINK, SET_BOX_CLOSE,   /* the foot, left to right */
        SET_BOX_TILE,                                       /* ROTATION (the watch: SCREEN) */
-       SET_BOX_GFX, SET_BOX_N };                           /* GRAPHICS */
+       SET_BOX_GFX, SET_BOX_N,                             /* GRAPHICS */
+       SET_BOX_SD = SET_BOX_N };                           /* the SD CARD square (PT_SD_CARD boards only: between LINK and CLOSE) */
+/* THE SD CARD (the FNK0115 and the CrowPanel P4, TANK_WIDE: the boards with a card slot this build drives). The settings
+ * foot gets a fourth square, a card, between LINK and CLOSE; it opens the settings page's SD CARD face: EXPORT TO CARD,
+ * IMPORT FROM CARD (twice: SURE?), BACK, and a line of news from the platform (render_sd_page_note: what the last visit
+ * to the card did). The card is used at BOOT only (the CrowPanel's card and its C6 share one SDMMC host), so both buttons
+ * hand the platform a restart. What travels: the tanks, the shelf, the visitor book and the board's settings - never the
+ * Wi-Fi networks (firmware/main/sd_backup.c) */
+#ifdef TANK_WIDE
+#define PT_SD_CARD 1
+#else
+#define PT_SD_CARD 0
+#endif
+enum { SDP_BOX_BACK = 0, SDP_BOX_EXPORT, SDP_BOX_IMPORT, SDP_BOX_N };
+void render_sd_page_box(int which, int *x, int *y, int *w, int *h);   /* where each is drawn (PAGE coordinates) */
+int  render_sd_page_tap(float x, float y);                            /* the bare hit test (FRAME px): SET_TAP_SD_EXPORT / _IMPORT / _SD_PAGE (BACK) / _NONE */
+bool render_sd_page(void);                                            /* the SD CARD face is the one up */
+void render_sd_page_show(bool on);                                    /* (the tests) that face up, or the settings page's own */
+void render_sd_page_note(const char *line);                           /* the platform's news line (NULL or "": none); copied */
+bool render_sd_page_sure(const tank_t *t);                            /* IMPORT is armed: the next tap on it within SDP_SURE_S imports */
+#define SDP_SURE_S 4.0
 void render_settings_box(int which, int *x, int *y, int *w, int *h);
 /* GRAPHICS (0.4.2): a DEVICE setting, beside the brightness and the volume - not a tank's (the boards keep it in NVS
  * "gfx", the sim in its device file). Stored 1 LOW, 2 MEDIUM, 3 HIGH; HIGH by default, for a device that never saved one,
@@ -1308,7 +1331,8 @@ int render_ms_down(void);
  * (SET_FOOT_Y, SET_UPD_X / _W and SET_CLOSE_X are the old text foot's places, kept for the ADVANCED page's) */
 #define SET_NAV_SQ    MSP_FOOT_SQ
 #define SET_NAV_GAP   24
-#define SET_NAV_X(i)  ((PAGE_W - 3 * SET_NAV_SQ - 2 * SET_NAV_GAP) / 2 + (i) * (SET_NAV_SQ + SET_NAV_GAP))   /* 0 UPDATES, 1 LINK, 2 CLOSE */
+#define SET_NAV_N     (3 + PT_SD_CARD)   /* UPDATES, LINK, (the SD CARD,) CLOSE */
+#define SET_NAV_X(i)  ((PAGE_W - SET_NAV_N * SET_NAV_SQ - (SET_NAV_N - 1) * SET_NAV_GAP) / 2 + (i) * (SET_NAV_SQ + SET_NAV_GAP))   /* 0 UPDATES, 1 LINK, (2 SD,) last CLOSE */
 #if TANK_WORN
 #define SET_NAV_Y     368
 #else

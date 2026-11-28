@@ -43,6 +43,10 @@
 #include "collection.h"
 #include "boot_show.h"
 #include "update_mode.h"
+#ifdef TANK_WIDE
+#include "sd_backup.h"
+static void request_sd(int op);             /* (below, beside request_update) */
+#endif
 #include "net_time.h"
 #include "clock_gate.h"
 #include <sys/time.h>
@@ -2151,6 +2155,9 @@ static void tank_task(void *arg) {
              what the page shows is what is kept; written only when it differs from what is stored) */
           else if (w == SET_TAP_GFX) { if (nvs_u8("gfx", 0) != v) nvs_u8_put("gfx", v); ESP_LOGI(TAG, "settings: graphics %s (saved; the render takes it up at its next frame)", render_gfx_name()); }
           else if (w == SET_TAP_VIG) { if (nvs_u8("vigoff", 255) != !v) nvs_u8_put("vigoff", !v); ESP_LOGI(TAG, "settings: vignette %s (saved; the render takes it up at its next frame)", v ? "ON" : "OFF"); }
+#ifdef TANK_WIDE
+          else if (w == SET_TAP_SD_EXPORT || w == SET_TAP_SD_IMPORT) request_sd(w == SET_TAP_SD_IMPORT ? SDB_IMPORT : SDB_EXPORT);   /* the SD CARD page: save, restart, the boot uses the card */
+#endif
           else if (w == SET_TAP_ROTATE) {
               if (tank.orient_manual) ESP_LOGI(TAG, "settings: rotation %s (no IMU: turned by hand)", v ? "TURNED" : "UPRIGHT");
               else ESP_LOGI(TAG, "settings: rotation %s", v ? (tank.orient_q == 2 ? "LOCKED (turned over)" : tank.orient_q ? "LOCKED (on a side)" : "LOCKED (upright)") : "unlocked (the picture follows the tank)");
@@ -2860,6 +2867,25 @@ static void request_update(bool add) {
     update_mode_request(add);                /* restarts */
 }
 void device_update_check(void) { request_update(false); }
+#ifdef TANK_WIDE
+/* the SD CARD page's EXPORT / IMPORT: saved as for an update, then the restart; the boot mounts the card before anything
+ * reads the save (sd_backup.h) and the board comes up with what it read */
+static void request_sd(int op) {
+    if (render_reset_erase_armed()) { ESP_LOGW(TAG, "SD card refused: ERASE EVERYTHING is about to begin"); return; }
+    touch_port_confirm_answer(-1);
+    progression_save(&tank);
+    {   /* the shelf's free slots emptied first: the card's copy carries only the shelf (shelf.h, THE FOREIGN SECTORS) */
+        shelf_busy = wdt_feed; wdt_feed();     /* (the first scrub of a board can be ~470 sector erases on this task: fed after each) */
+        const int n = shelf_scrub();
+        if (n < 0) ESP_LOGW(TAG, "SD card: the shelf has work owed - its free slots left as they are");
+    }
+    bat_hist_save();
+    batlog_add(battery_pct(), battery_port_vbat_mv(), display_port_brightness(), false, op == SDB_IMPORT ? "sd in" : "sd out");
+    audio_port_sleep();
+    ota_valid_now(op == SDB_IMPORT ? "SD IMPORT" : "SD EXPORT");
+    sd_backup_request(op);                   /* restarts */
+}
+#endif
 /* the installer page asked a RUNNING tank for the networks (its Connect to /
  * Change Wi-Fi): saved the same way, then the restart into provisioning mode */
 void device_provision_request(void) {
@@ -2888,6 +2914,10 @@ void app_main(void) {
     gpio_deep_sleep_hold_dis();              /* a deep-sleep wake is a boot: the night's pad holds end here */
 #endif
     nvs_start();
+#ifdef TANK_WIDE
+    sd_backup_boot();                        /* THE SD CARD page's visit, if one was asked: before anything reads the save, before Wi-Fi (sd_backup.h) */
+    render_sd_page_note(sd_backup_note());
+#endif
     director_early();                        /* the installer page's handshake, answered from here on (director.c) */
     { int carried = batlog_init();       /* the battery log survives every reset but a power-on */
       if (carried) ESP_LOGI(TAG, "batlog: %d samples carried through the reset (director `batlog` reads them)", carried); }

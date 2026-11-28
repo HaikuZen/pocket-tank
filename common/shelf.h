@@ -221,6 +221,11 @@ bool shelf_swap(int i, const uint16_t *thumb, int w, int h, const void *carry, s
 /* the work a refused write left (a journal or the carry not deleted, a slot not erased): cleanup only with the markers - tried
    before every save of the tank and before any MY TANKS action, which is refused while it is not clear. true = none left */
 bool shelf_tidy(void);
+/* THE FOREIGN SECTORS (the SD CARD page, 2026-11-28): every sector of a slot that is neither a tank's nor a visitor book's
+ * and is not blank - a removed tank's snapshot and save (forget_slot erases only the header), another firmware's leftovers
+ * (the CrowPanel's factory data filled 470 sectors) - erased, so a card's copy of the shelf carries only the shelf. Only
+ * with the shelf booted, not stuck, and nothing owed (shelf_tidy). The number erased, or -1 (not now / the flash refused) */
+int  shelf_scrub(void);
 bool shelf_peek_carry(void *buf, size_t len);
 void shelf_carry_done(void);
 /* the tank on the glass's name as it travels on its fish's passports (passport_t.home_name, 16 bytes): one line, or ""
