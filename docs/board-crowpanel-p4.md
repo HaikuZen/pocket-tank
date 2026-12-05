@@ -114,10 +114,31 @@ CROWP4_PORT=/dev/ttyUSB3 tools/flash_crowp4.sh          # later: the app (and ot
 
 or `idf.py -B <dir> -DIDF_TARGET=esp32p4 -DSDKCONFIG=<dir>/sdkconfig
 "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.crowp4" build`, or the
-`crowp4` preset in firmware/CMakePresets.json. IDF 5.4.1, the signing key as
+`crowp4` preset in firmware/CMakePresets.json. IDF 5.4.1 (below: why), the signing key as
 for every board. `--full` replaces Elecrow's factory firmware: the first
 board's whole flash was read back first (16 MB at 460800 baud; at 921600 the
 CH340 dropped bytes).
+
+### Why IDF 5.4.1
+
+The board stays on 5.4.1 because of **size**, not because of the C6. esp_hosted
+2.12.x, which matches the C6's factory 2.12.3 firmware, builds and runs on IDF
+6.1 too: ArtShow uses that pair on this board on 6.1, Wi-Fi included. A 6.1
+build of the tank (2026-12-05) compiles, but its image is 2,570,922 bytes,
+14.7 KB over the 0x270000 an OTA slot can hold once signed (the signed image
+is padded to 64 KB, plus the 4 KB signature). On 5.4.1 it is 2,551,159 bytes,
+4.7 KB under. A 6.1 build also needs:
+
+- `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y` and `CONFIG_ESP32P4_REV_MIN_100=y`:
+  IDF 6 builds for P4 rev 3 silicon by default, and this board's chip is older.
+  Without them the image will not boot.
+- `# CONFIG_VFS_SUPPRESS_SELECT_DEBUG_OUTPUT is not set`: with it on, 6.1's
+  vfs.c defines `LOG_LOCAL_LEVEL` itself, which clashes with the P4 images'
+  log trim in firmware/CMakeLists.txt.
+- The bootloader fits at INFO with 240 bytes to spare (0x5f10 of 0x6000).
+
+display_port_dsi.c already takes IDF 6's name for the pixel format
+(`.in_color_format`). Moving to 6.1 is a matter of trimming about 15 KB more.
 
 ## First flash: what to check
 

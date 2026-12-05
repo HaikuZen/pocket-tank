@@ -1,6 +1,8 @@
 # the Elecrow CrowPanel P4 only (docs/board-crowpanel-p4.md): its EK79007 MIPI-DSI panel, and Wi-Fi
-# through the onboard ESP32-C6 over SDIO. esp_hosted 2.12.x: 3.x wants IDF 5.5, and Elecrow's C6 slave
-# firmware is 2.12.3; esp_wifi_remote 1.6.3 is the last to keep esp_hosted < 3.0
+# through the onboard ESP32-C6 over SDIO. esp_hosted 2.12.x, the same major version as Elecrow's C6 slave
+# firmware (2.12.3): 3.x would want the C6 updated to match. esp_wifi_remote 1.6.3 is the last to keep
+# esp_hosted < 3.0. These pins build on IDF 5.4.1 and 6.1 alike: the C6 is not why the board stays on 5.4.1
+# (docs/board-crowpanel-p4.md, "Why IDF 5.4.1").
 dependencies:
   idf: ">=5.4"
   espressif/esp_lcd_ek79007:

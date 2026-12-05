@@ -36,6 +36,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_ek79007.h"
 #include "esp_attr.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -180,7 +181,11 @@ bool display_port_init(void) {
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
         .dpi_clock_freq_mhz = DPI_CLK_MHZ,
         .virtual_channel = 0,
+#if ESP_IDF_VERSION_MAJOR >= 6
+        .in_color_format = LCD_COLOR_FMT_RGB565,          /* (IDF 6 renamed it; 5.x: .pixel_format) */
+#else
         .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
+#endif
         .num_fbs = NUM_FBS,
         .video_timing = {
             .h_size = C_PANEL_W, .v_size = C_PANEL_H,
