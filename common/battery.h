@@ -74,6 +74,9 @@ void battery_init(bat_t *b, const bat_hist_t *saved);   /* saved = NULL, or a bl
 int  battery_tick(bat_t *b, int64_t now_unix, float dt, int pct, int state);
 void battery_woke(bat_t *b);            /* back from sleep: what the gauge lost asleep is not screen-on drain */
 bool battery_take_save(bat_t *b);       /* true once when h should be written: cable edges, every 10 awake minutes */
+/* (0.4.5) the Tab5's short save heartbeat (progression_heartbeat_short): only a reading from the real gauge that says ON
+   BATTERY. The cable in (charging, full or not), no reading, or a gauge staged by the director: the 10-minute one */
+bool battery_save_short(bool reading_ok, int state, bool staged);
 /* THE CLOCK MOVED (0.4.3; C1704 on the 1.8, 11-20: UNPLUGGED 1 DAY AND 2 HOURS AGO after two hours off). since_unix is a wall
  * clock stamp, so a correction of the clock would read as time on (or off) the cable unless the stamp goes with it:
  * - battery_clock_owed: the platform says whether the clock is behind real time (it was resumed at a save; NVS "netlag"),
@@ -96,6 +99,11 @@ bool battery_take_save(bat_t *b);       /* true once when h should be written: c
 void battery_clock_owed(bat_t *b, bool owed);
 void battery_clock_moved(bat_t *b, int64_t delta_s, int how);
 void battery_clock_unknown(bat_t *b);
+/* (0.4.4) a sync set the clock to now_unix, from was_unix (0 = it had stopped: not known). An edge stamped AFTER now was
+ * taken on a clock that ran ahead (C1704: the line hid itself, its stamp in the clock's future, until the clock caught up
+ * and then read short): it moves back with the step if that places it, else it is dropped. Otherwise as before: moved as
+ * BAT_CLOCK_PAID with a known step, battery_clock_unknown without one. */
+void battery_clock_synced(bat_t *b, int64_t now_unix, int64_t was_unix);
 void battery_info(const bat_t *b, int64_t now_unix, int pct, int mv, int state, bat_info_t *out);
 /* "45M", "2H 15M", "3D 4H" (minutes; < 0 = "-") */
 void battery_fmt_dur(char *buf, int n, int min);

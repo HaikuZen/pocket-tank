@@ -13,6 +13,97 @@
 
 /* THE BACKGROUNDS' PICTURES on the big screens (0.4.3, THE WIDE FRAME): the wide scenes themselves, at the two sizes the
    shop draws them - its pane's and its rows' (tools/bg_thumbs_big.py makes them from the 10.1's renders) */
+#ifndef PT_BGT_PACKED
+#define PT_BGT_PACKED 1               /* (0.4.5, THE APP'S ROOM) 0: the tables as they were (bg_thumbs_big.inc, 195,712 B in the image) */
+#endif
+#if PT_BGT_PACKED
+/* THE PICTURES PACKED (0.4.5, docs app-space-0.4.5.md move 1): the same tables as one raw-deflate stream (bg_thumbs_big_z.inc,
+   tools/bg_thumbs_big_z.py; ~79 KB in the image instead of ~196 KB), unpacked ONCE into PSRAM by render_bgt_warm() - at boot
+   on a board (main.c, beside the card icons: before the tank task starts, so no frame ever waits on it) - and checked against
+   BGT_RAW_HASH. Unpacked by the chip ROM's inflater on a board (tinfl: no code of ours) and by sim/pt_inflate.c in the sim.
+   If PSRAM refuses the 191 KB (or the inflater's ~11 KB of scratch), or the stream does not unpack to the hash, nothing is
+   kept and the shop draws its background rows and pane WITHOUT their pictures (the names, prices and buttons as ever); it is
+   not tried again inside a frame. --selftest-bgt-pack pins all eleven against bg_thumbs_big.inc. */
+#include "bg_thumbs_big_z.inc"
+#ifdef ESP_PLATFORM
+#include "miniz.h"                    /* (esp_rom: tinfl_decompress lives in the ROM of the P4 and the S3) */
+#include "esp_heap_caps.h"
+/* (review nit 2) the pictures' own PSRAM, not the cards' lender: a refusal is logged once by main.c with its real cause */
+static void *bgt_alloc(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+static void bgt_free(void *p) { heap_caps_free(p); }
+#else
+static void *bgt_alloc(size_t n) { return malloc(n); }
+static void bgt_free(void *p) { free(p); }
+#endif
+static const uint8_t *g_bgt;          /* the unpacked tables (PSRAM), or NULL */
+static int g_bgt_state;               /* 0 not tried yet, 1 unpacked and checked, -1 failed (never tried again) */
+#ifdef PT_SIM_SWITCHES
+static int g_bgt_fault;               /* the selftest's faults: 1 PSRAM refused, 2 a damaged stream */
+#endif
+static bool bgt_inflate(const uint8_t *z, size_t zn, uint8_t *out) {
+#ifdef ESP_PLATFORM
+    tinfl_decompressor *d = bgt_alloc(sizeof *d);
+    if (!d) return false;
+    tinfl_init(d);
+    size_t in_n = zn, out_n = BGT_RAW_LEN;
+    const tinfl_status s = tinfl_decompress(d, z, &in_n, out, out, &out_n, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    bgt_free(d);
+    return s == TINFL_STATUS_DONE && out_n == BGT_RAW_LEN;
+#else
+    extern bool pt_inflate_raw(const uint8_t *in, size_t in_n, uint8_t *out, size_t out_n);
+    return pt_inflate_raw(z, zn, out, BGT_RAW_LEN);
+#endif
+}
+/* unpack the pictures now (once; the caller times it). *hash: FNV-1a of what came out (0 if nothing). true: unpacked and equal to BGT_RAW_HASH */
+bool render_bgt_warm(uint32_t *hash) {
+    if (g_bgt_state) { if (hash) *hash = g_bgt ? BGT_RAW_HASH : 0; return g_bgt_state > 0; }
+    uint8_t *out = NULL; uint32_t h = 0;
+#ifdef PT_SIM_SWITCHES
+    if (g_bgt_fault != 1)
+#endif
+    out = bgt_alloc(BGT_RAW_LEN);
+    if (out) {
+        const uint8_t *z = bgt_z; size_t zn = sizeof bgt_z;
+#ifdef PT_SIM_SWITCHES
+        static uint8_t bad[sizeof bgt_z];
+        if (g_bgt_fault == 2) { memcpy(bad, bgt_z, sizeof bad); bad[sizeof bad / 2] ^= 0x5a; bad[100] ^= 0xff; z = bad; }
+#endif
+        if (bgt_inflate(z, zn, out)) {
+            h = 0x811c9dc5u;
+            for (size_t i = 0; i < BGT_RAW_LEN; i++) h = (h ^ out[i]) * 0x01000193u;
+        }
+        if (h == BGT_RAW_HASH) { g_bgt = out; out = NULL; }
+        bgt_free(out);
+    }
+    g_bgt_state = g_bgt ? 1 : -1;
+    if (hash) *hash = h;
+    return g_bgt_state > 0;
+}
+#ifdef PT_SIM_SWITCHES
+/* (--selftest-bgt-pack) forget the unpack and arm a fault for the next warm (0 none, 1 PSRAM refused, 2 a damaged stream) */
+void render_bgt_test_reset(int fault) { bgt_free((void *)g_bgt); g_bgt = NULL; g_bgt_state = 0; g_bgt_fault = fault; }
+void render_bgt_test_fault(int fault) { g_bgt_fault = fault; }   /* (the fault alone: the state kept) */
+/* (--selftest-bgt-pack) picture bg's three parts as drawn (false: nothing to draw) */
+bool render_bgt_test_parts(int bg, const uint16_t **pal, const uint8_t **big, const uint16_t **small) {
+    if ((unsigned)bg >= BGT_PICS || !g_bgt) return false;
+    *pal = (const uint16_t *)(g_bgt + BGT_OFF[bg][0]); *big = g_bgt + BGT_OFF[bg][1]; *small = (const uint16_t *)(g_bgt + BGT_OFF[bg][2]);
+    return true;
+}
+#endif
+_Static_assert(BGT_PICS == BG_N, "one packed picture for every background");
+static void big_bg_thumb(ctx_t *c, int x, int y, int bg, bool big) {
+    if ((unsigned)bg >= BG_N) return;
+#ifndef ESP_PLATFORM
+    if (!g_bgt_state) render_bgt_warm(NULL);   /* (the sim's tools and tests may come here first. Never on a board: main.c unpacks
+                                                  at boot, before the tank task, and two render cores must not both unpack here) */
+#endif
+    if (!g_bgt) return;                               /* (unpack failed: the row and pane drawn without their picture) */
+    if (big) { const uint8_t *p = g_bgt + BGT_OFF[bg][1]; const uint16_t *pal = (const uint16_t *)(g_bgt + BGT_OFF[bg][0]);
+        for (int j = 0; j < BGT_BIG_H; j++) for (int i = 0; i < BGT_BIG_W; i++) px565_blend(c, x + i, y + j, pal[*p++], 255); }
+    else { const uint16_t *p = (const uint16_t *)(g_bgt + BGT_OFF[bg][2]);
+        for (int j = 0; j < BGT_SMALL_H; j++) for (int i = 0; i < BGT_SMALL_W; i++) px565_blend(c, x + i, y + j, *p++, 255); }
+}
+#else
 #include "bg_thumbs_big.inc"
 static void big_bg_thumb(ctx_t *c, int x, int y, int bg, bool big) {
     if ((unsigned)bg >= BG_N) return;
@@ -21,6 +112,29 @@ static void big_bg_thumb(ctx_t *c, int x, int y, int bg, bool big) {
     else { const uint16_t *p = BGT[bg].small;
         for (int j = 0; j < BGT_SMALL_H; j++) for (int i = 0; i < BGT_SMALL_W; i++) px565_blend(c, x + i, y + j, *p++, 255); }
 }
+bool render_bgt_warm(uint32_t *hash) { if (hash) *hash = 0; return true; }   /* (the tables whole: nothing to unpack) */
+#endif
+#if PT_BGT_PACKED && defined(PT_SIM_SWITCHES)
+/* (--selftest-bgt-pack) every picture drawn at both sizes into a scratch frame, as the shop draws them: through big_bg_thumb
+   (pal == NULL) or, the reference, the same loops over the tables given. Returns the FNV-1a of the frame */
+uint32_t render_bgt_test_draw(const uint16_t *const pal[], const uint8_t *const big[], const uint16_t *const small[]) {
+    static uint16_t fb[TANK_W * TANK_H];
+    for (int i = 0; i < TANK_W * TANK_H; i++) fb[i] = (uint16_t)(0x1234 + i * 7);
+    ctx_t c = ctx_full(fb, TANK_W, 1.0f);
+    for (int bg = 0; bg < BGT_PICS; bg++) {
+        const int x = 8 + (bg % 4) * (BGT_BIG_W + 8), y = 8 + (bg / 4) * (BGT_BIG_H + BGT_SMALL_H + 16);
+        if (!pal) { big_bg_thumb(&c, x, y, bg, true); big_bg_thumb(&c, x, y + BGT_BIG_H + 8, bg, false); continue; }
+        const uint8_t *p = big[bg];
+        for (int j = 0; j < BGT_BIG_H; j++) for (int i = 0; i < BGT_BIG_W; i++) px565_blend(&c, x + i, y + j, pal[bg][*p++], 255);
+        const uint16_t *q = small[bg];
+        for (int j = 0; j < BGT_SMALL_H; j++) for (int i = 0; i < BGT_SMALL_W; i++) px565_blend(&c, x + i, y + BGT_BIG_H + 8 + j, *q++, 255);
+    }
+    uint32_t h = 0x811c9dc5u; const uint8_t *b = (const uint8_t *)fb;
+    for (size_t i = 0; i < sizeof fb; i++) h = (h ^ b[i]) * 0x01000193u;
+    return h;
+}
+#endif
+
 #include "setup.h"
 static int g_w_tab;                   /* a fish's pane: 0 MILESTONES, 1 STORY, 2 TRAITS */
 static short g_w_bowl_top = -1;       /* THE WAITING ROW's top, where the page last drew it */
@@ -236,7 +350,8 @@ static uint32_t wk_key(const tank_t *t, const wrow_t *rows, int n, const fry_req
     h = WK_MIX(h, 0x4b);                                             /* (the page: the UPGRADES page keeps the same two records) */
     h = WK_MIX(h, g_w_kind); h = WK_MIX(h, g_w_slot); h = WK_MIX(h, g_w_tab); h = WK_MIX(h, g_w_gate); h = WK_MIX(h, g_w_tank_k);
     h = WK_MIX(h, g_ms_sell_armed); h = WK_MIX(h, g_ms_sell_asked); h = WK_MIX(h, n); h = WK_MIX(h, staged); h = WK_MIX(h, collection_count() > 0);
-    h = WK_MIX(h, (int)t->sd_balance); h = WK_MIX(h, t->tank_ms_bits); h = WK_MIX(h, t->tank_ms_seen); h = WK_MIX(h, t->n_fish);
+    h = WK_MIX(h, (int)t->sd_balance); h = WK_MIX(h, t->sd_unlocks); h = WK_MIX(h, t->tank_ms_bits);   /* (sd_unlocks: which tank badges show) */
+    h = WK_MIX(h, t->tank_ms_seen); h = WK_MIX(h, t->n_fish);
     for (int r = 0; r < n; r++) {
         h = WK_MIX(h, rows[r].kind); h = WK_MIX(h, rows[r].slot);
         if (rows[r].kind != WS_FISH) continue;
@@ -245,7 +360,7 @@ static uint32_t wk_key(const tank_t *t, const wrow_t *rows, int n, const fry_req
         h = WK_MIX(h, f->stage); h = WK_MIX(h, f->evo); h = WK_MIX(h, f->ms_bits); h = WK_MIX(h, f->ms_seen); h = WK_MIX(h, f->color); h = WK_MIX(h, f->accent); h = WK_MIX(h, f->fin);
         if (tank_is_visitor(rows[r].slot)) h = WK_MIX(h, t->vis_badge[rows[r].slot - N_FISH_MAX]);
     }
-    for (int k = 0; k < nreq; k++) { h = WK_MIX(h, req[k].kind); h = WK_MIX(h, req[k].met); h = WK_MIX(h, (int)(req[k].frac * 140)); for (const char *q = req[k].progress; *q; q++) h = WK_MIX(h, *q); }
+    for (int k = 0; k < nreq; k++) { h = WK_MIX(h, req[k].kind); h = WK_MIX(h, req[k].met); h = WK_MIX(h, (int)(140 * req[k].frac + 0.5f)); h = WK_MIX(h, (int)(MSP_ICON * req[k].frac + 0.5f));   /* (the bars' widths as drawn: the pane's, the list row's) */ for (const char *q = req[k].progress; *q; q++) h = WK_MIX(h, *q); }
     if (g_w_kind == WS_FISH && g_w_slot >= 0 && g_w_slot < N_FISH_SLOTS) {       /* the pane's own words */
         const fish_t *f = &t->fish[g_w_slot];
         h = WK_MIX(h, f->shape); h = WK_MIX(h, f->fins); h = WK_MIX(h, f->pattern);
@@ -257,12 +372,24 @@ static uint32_t wk_key(const tank_t *t, const wrow_t *rows, int n, const fry_req
     }
     return h;
 }
+/* A LIST ROW'S BOX is its row's whole band left of the name (0.4.4: a full-grown elder reaches x WL_X + 8, and on the Tab5
+   it is 47 px tall in a 50 px row - from WL_X + 10 and 46 px every frame of such a tank was whole). Its ground is the
+   row's as the list draws it, clipped to the box: the pane, and the picked row's fill and outline. g_wk_row: the next
+   box's row top, or -1 (a plain fill) */
+static int g_wk_row = -1; static bool g_wk_row_sel;
+static void wk_ground(ctx_t *c, int x0, int y0, int x1, int y1, uint32_t bg) {
+    if (g_wk_row < 0) { rect_fill(c, x0, y0, x1 - x0 + 1, y1 - y0 + 1, bg); return; }
+    ctx_t k = *c; k.fb = c->fb + y0 * c->stride + x0; k.ox = x0; k.oy = y0; k.w = x1 - x0 + 1; k.h = y1 - y0 + 1;
+    rect_fill(&k, x0, y0, x1 - x0 + 1, y1 - y0 + 1, W_PANE_BG);
+    if (g_wk_row_sel) { rect_fill(&k, WL_X + 8, g_wk_row, WL_W - 16, WL_ROW_H - 2, W_BTN_FILL); rect_edge(&k, WL_X + 8, g_wk_row, WL_W - 16, WL_ROW_H - 2, MSP_TEAL); }
+    g_wk_row = -1;
+}
 /* every moving box: its cell back to its ground, then its fish; false = one swam out of its cell */
 static bool w_anim_all(const tank_t *t, uint16_t *fb, int stride, const wrow_t *rows, int n, const fry_req_t *req, int nreq, bool staged) {
     ctx_t c = ctx_full(fb, stride, 1.0f);
     bool in = true; g_wk_n = 0;
 #define WK_BOX(x0_, y0_, x1_, y1_, bg_, draw_) do { const int bx0 = (x0_), by0 = (y0_), bx1 = (x1_), by1 = (y1_); \
-        rect_fill(&c, bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1, (bg_)); g_bb_on = true; g_bb_x0 = g_bb_y0 = 1 << 20; g_bb_x1 = g_bb_y1 = -(1 << 20); draw_; g_bb_on = false; \
+        wk_ground(&c, bx0, by0, bx1, by1, (bg_)); g_bb_on = true; g_bb_x0 = g_bb_y0 = 1 << 20; g_bb_x1 = g_bb_y1 = -(1 << 20); draw_; g_bb_on = false; \
         struct { int x0, y0, x1, y1; } b_ = { g_bb_x0, g_bb_y0, g_bb_x1, g_bb_y1 }; \
         if (b_.x0 <= b_.x1 && (b_.x0 + PAGE_X < bx0 || b_.x1 + PAGE_X > bx1 || b_.y0 + PAGE_Y < by0 || b_.y1 + PAGE_Y > by1)) in = false; \
         if (g_wk_n < WK_MAX) { short *q = g_wk_box + g_wk_n * 4; q[0] = (short)bx0; q[1] = (short)by0; q[2] = (short)bx1; q[3] = (short)by1; g_wk_n++; } } while (0)
@@ -272,11 +399,13 @@ static bool w_anim_all(const tank_t *t, uint16_t *fb, int stride, const wrow_t *
         const uint32_t bg = sel ? W_BTN_FILL : W_PANE_BG;
         if (rows[r].kind == WS_FISH) {
             const fish_t *f = &t->fish[rows[r].slot];
-            WK_BOX(WL_X + 10, top + 1, WL_X + 93, top + WL_ROW_H - 4, bg,
+            g_wk_row = top; g_wk_row_sel = sel;
+            WK_BOX(WL_X + 8, top + 1, WL_X + 93, top + WL_ROW_H - 1, bg,
                    fish_as_is(fb, stride, WL_FISH_X - PAGE_X, top + WL_ROW_H / 2 - PAGE_Y, f->size, f, f->color, f->fin, f->accent, FISH_ROOM_ROW, true, t->clock));
         } else if (rows[r].kind == WS_FRY) {
             const uint32_t fry_rgb = staged ? MSP_TEAL : MSP_DIM;
-            WK_BOX(WL_X + 10, top + 1, WL_X + 93, top + WL_ROW_H - 4, bg,
+            g_wk_row = top; g_wk_row_sel = sel;
+            WK_BOX(WL_X + 8, top + 1, WL_X + 93, top + WL_ROW_H - 1, bg,
                    render_fish_preview(fb, stride, WL_FISH_X - PAGE_X, top + WL_ROW_H / 2 - PAGE_Y, 0.55f, fry_rgb, fry_rgb, fry_rgb, NULL, FISH_ROOM_ROW, t->clock));
             for (int k = 0; k < nreq; k++) if (!fry_req_icon(req[k].kind)) {       /* GROW: the youngest fish, in the gate's cell */
                 const int x = WL_BADGE_X0 + k * WL_BADGE_DX, y = top + (WL_ROW_H - MSP_ICON) / 2 - 2;
@@ -290,6 +419,16 @@ static bool w_anim_all(const tank_t *t, uint16_t *fb, int stride, const wrow_t *
         WK_BOX(evo ? WD_X + 16 : WD_X + 40, WC_Y + 8, evo ? WD_EVO_BOX_X0 - 1 : WD_X + WD_W - 40, WC_Y + 132, W_PANE_BG,
                fish_as_is(fb, stride, CX - PAGE_X, WC_Y + 78 - PAGE_Y, f->size * 1.6f, f, f->color, f->fin, f->accent, FISH_ROOM_CARD, false, t->clock));
         if (evo) WK_BOX(WD_EVO_BOX_X0, WD_EVO_BOX_Y0, WD_EVO_BOX_X1, WD_EVO_BOX_Y1, W_PANE_BG, w_evolve_draw(&c, t->clock));
+    } else if (g_w_kind == WS_FRY) {          /* (0.4.4, Strato 11-29: the keeper page slow) NEW FRY's pane: the fry-to-be and GROW's fish */
+        const uint32_t fry_rgb = staged ? MSP_TEAL : MSP_DIM;
+        WK_BOX(WD_X + 2, WC_Y + 2, WD_X + WD_W - 3, WC_Y + 118, W_PANE_BG,     /* (above NEW FRY's word at +122) */
+               render_fish_preview(fb, stride, WD_X + WD_W / 2 - PAGE_X, WC_Y + 70 - PAGE_Y, 0.9f, fry_rgb, fry_rgb, fry_rgb, NULL, FISH_ROOM_CARD, t->clock));
+        for (int k = 0; k < nreq; k++) if (!fry_req_icon(req[k].kind)) {
+            const int x = WD_X + 28, y = WC_Y + 246 + k * WD_GATE_DY;            /* (the gate's art, as the pane draws it) */
+            WK_BOX(x - 3, y - 1, x + MSP_ICON + 2, y + MSP_ICON, W_PANE_BG, w_fry_badge(&c, fb, stride, t, x, y, &req[k]));
+        }
+    } else if (g_w_kind == WS_TANK) {         /* TANK's pane: the school (above TANK's word at +112) */
+        WK_BOX(WD_X + 2, WC_Y + 2, WD_X + WD_W - 3, WC_Y + 110, W_PANE_BG, ms_school(t, fb, stride, WD_X - PAGE_X, WC_Y + 20 - PAGE_Y, WD_W));
     }
     return in;
 }
@@ -321,7 +460,7 @@ void render_milestones(const tank_t *t, uint16_t *fb, int stride) {
     }
     wk_t *kp = g_wk[0].fb == fb ? &g_wk[0] : g_wk[1].fb == fb ? &g_wk[1] : g_wk[0].frame <= g_wk[1].frame ? &g_wk[0] : &g_wk[1];
     const bool keep = !g_ms_whole_dbg && kp->fb == fb && kp->ok && kp->key == key && kp->other == g_ctx_other && stride == TANK_W
-                      && kp->frame < g_rframe && kp->frame >= g_wk_run0 && g_w_kind == WS_FISH;
+                      && kp->frame < g_rframe && kp->frame >= g_wk_run0 && g_w_kind != WS_NONE;
     g_ms_in = true; g_dirty_hold = true; g_wk_n = -1;
     if (keep && w_anim_all(t, fb, stride, rows, n, req, nreq, staged)) { kp->frame = g_rframe; g_wk_kept_n++; g_ms_in = false; return; }
     g_wk_whole_n++; g_wk_n = -1;
@@ -522,7 +661,7 @@ void render_milestones(const tank_t *t, uint16_t *fb, int stride) {
     {   /* the moving boxes, by the kept frame's own lines; then what this buffer holds */
         const bool in = w_anim_all(t, fb, stride, rows, n, req, nreq, staged);
         g_wk_n = -1;                                                   /* (this frame was drawn whole: the port turns it whole) */
-        if (!g_ms_whole_dbg) { kp->fb = fb; kp->key = key; kp->ok = in && g_w_kind == WS_FISH; kp->frame = g_rframe; kp->other = g_ctx_other; }
+        if (!g_ms_whole_dbg) { kp->fb = fb; kp->key = key; kp->ok = in && g_w_kind != WS_NONE; kp->frame = g_rframe; kp->other = g_ctx_other; }
     }
     g_ms_in = false;
 }
@@ -680,8 +819,13 @@ static int  g_wsh_sel = -99;          /* the picked row's code: an item, SHOP_RO
 static bool g_wsh_earn;               /* the pane shows HOW TO EARN */
 static unsigned g_wsh_open;           /* how many times the page was left: the shelf's thumbs are built again at each opening, so a buffer that
                                          holds the page from before is not this one (the tile test: left and back in one frame) */
+#ifdef PT_BIG_POCKET_CONST
+#define g_big_pocket false        /* (a board: nothing asks for the pocket pages - render.h, 0.4.5 D1) */
+void render_big_pocket_pages(bool on) { (void)on; }
+#else
 static bool g_big_pocket;         /* (the pocket page instead: the suites written for it) */
 void render_big_pocket_pages(bool on) { g_big_pocket = on; }
+#endif
 static int wsh_settle(const tank_t *t, int *rows) {
     const int n = shp_list(t, rows);
     for (int i = 0; i < n; i++) if (rows[i] == g_wsh_sel) return n;
@@ -1117,6 +1261,59 @@ enum { WST_R_FEED, WST_R_UPDATES, WST_R_LINK, WST_R_GFX };
 #endif
 enum { WST_HIT_TO_TANK = 110, WST_HIT_TO_KEEPER, WST_HIT_TO_SHOP, WST_HIT_TO_TANKS, WST_HIT_TO_VISITORS };
 static int g_wst_bright = -1, g_wst_volume = -1;     /* what the page last drew (the kept page's key leaves them out: its boxes) */
+#if PT_SWITCH_OFF
+/* SWITCH OFF (render.h): the row beside UPDATES, its page over the settings page. The page is up from the tap's release
+   (g_swo_up) and shows ASK or CABLE as the gauge stands at each frame (g_swo_bat, the platform's every frame). A page left
+   up when the settings page went away (any other way off it) is down the next time the page is drawn */
+#define SWO_X      (WST_RX + 250)                    /* the row's block: its label, its button under it */
+#define SWO_W      182
+#define SWO_PW     760                               /* the page: a panel in the middle of the content area */
+#define SWO_PH     314
+#define SWO_PX     (WC_X + (WC_W - SWO_PW) / 2)
+#define SWO_PY     ((TANK_H - SWO_PH) / 2)
+#define SWO_BW     260
+#define SWO_BH     64
+#define SWO_BY     (SWO_PY + 222)
+#define SWO_NO_X   (SWO_PX + 48)                      /* NO on the left, the action on the right (the reset prompt's order) */
+#define SWO_YES_X  (SWO_PX + SWO_PW - 48 - SWO_BW)
+enum { SET_HIT_SWO_ROW = 120, SET_HIT_SWO_YES, SET_HIT_SWO_NO };
+static bool g_swo_up; static int g_swo_bat, g_swo_press_kind = -1; static unsigned g_swo_frame;
+void render_switch_off_power(int on_battery) { g_swo_bat = on_battery == 1; }
+/* (the platform, at SET_TAP_SWITCH_OFF) its own fresh reading of the gauge: anything but ON BATTERY is no power-off - the
+   page turns to THE CABLE IS IN at once and stays up. True: let the power go */
+bool render_switch_off_answer(bool on_battery_now) {
+    if (on_battery_now) return true;
+    g_swo_bat = 0;
+    return false;
+}
+void render_switch_off_open(bool on) { g_swo_up = on; g_swo_frame = g_rframe; }
+int  render_switch_off_page(void) { return !g_swo_up ? SWO_PG_NONE : g_swo_bat ? SWO_PG_ASK : SWO_PG_CABLE; }
+static void swo_power_sign(ctx_t *c, int cx, int cy, uint32_t ink) {   /* the power sign: a ring open at the top, a bar through the gap */
+    for (int j = -13; j <= 13; j++) for (int i = -13; i <= 13; i++) {
+        const int d2 = i * i + j * j;
+        if (d2 > 12 * 12 || d2 < 9 * 9) continue;
+        if (j < 0 && i * i * 3 < j * j * 2) continue;  /* (the gap: about 40 degrees each side of straight up) */
+        rect_fill(c, cx + i, cy + j, 1, 1, ink);
+    }
+    rect_fill(c, cx - 1, cy - 15, 3, 15, ink);
+}
+static void swo_page(ctx_t *c) {
+    const bool ask = g_swo_bat;
+    for (int j = 0; j < TANK_H; j++) for (int i = 0; i < TANK_W; i++) px_blend(c, i, j, MSP_INK, 170);   /* the settings page dimmed under it */
+    rect_fill(c, SWO_PX, SWO_PY, SWO_PW, SWO_PH, W_PANE_BG);
+    rect_edge(c, SWO_PX, SWO_PY, SWO_PW, SWO_PH, MSP_TEAL);
+    const char *title = ask ? "SWITCH OFF?" : "THE CABLE IS IN";
+    static const char *const ASK[3] = { "YOUR FISH WAIT FOR YOU.", "TAP THE BUTTON ON THE SIDE", "TO TURN IT BACK ON." };
+    static const char *const CAB[3] = { "THE GLASS GOES DARK", "SO IT KEEPS CHARGING.", "UNPLUG IT TO SWITCH OFF." };
+    draw_text(c, SWO_PX + (SWO_PW - text_w(title, 4)) / 2, SWO_PY + 28, 4, 0xffffff, title);
+    for (int x = SWO_PX + 24; x < SWO_PX + SWO_PW - 24; x++) px_blend(c, x, SWO_PY + 76, MSP_DIM, 200);
+    for (int k = 0; k < 3; k++) { const char *l = ask ? ASK[k] : CAB[k]; draw_text(c, SWO_PX + (SWO_PW - text_w(l, 3)) / 2, SWO_PY + 100 + k * 34, 3, MSP_TEAL, l); }
+    button(c, SWO_NO_X, SWO_BY, SWO_BW, SWO_BH, W_BTN_FILL, MSP_TEAL, "NO", 3);
+    const char *yes = ask ? "SWITCH OFF" : "DARK GLASS";   /* the action: filled (by brightness, and its own words - never a colour alone) */
+    button(c, SWO_YES_X, SWO_BY, SWO_BW, SWO_BH, MSP_TEAL, MSP_TEAL, "", 3);
+    draw_text(c, SWO_YES_X + (SWO_BW - text_w(yes, 3)) / 2, SWO_BY + (SWO_BH - 21) / 2, 3, MSP_INK, yes);
+}
+#endif
 static int wst_slider_at(float x, int lo, int step) {
     const float f = (x - WST_SX0) / (float)(WST_SX1 - WST_SX0);
     const int pct = (int)lroundf(f * 100 / step) * step;
@@ -1155,10 +1352,20 @@ static void wst_arrow(ctx_t *c, int x, int y, bool right, bool live) {
 static uint32_t wst_key(const tank_t *t) {
     uint32_t h = 2166136261u;
     h = WK_MIX(h, 0x5e); h = WK_MIX(h, tank_light_choice(t)); h = WK_MIX(h, t->autofeed_off); h = WK_MIX(h, render_vignette()); h = WK_MIX(h, collection_count() > 0);
+#if PT_SWITCH_OFF
+    h = WK_MIX(h, render_switch_off_page());
+#endif
+#if PT_UPD_HINT_SHOW
+    h = WK_MIX(h, net_port_hint_offer());
+#endif
     return h;
 }
 void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, int volume) {
     if (g_big_pocket || s_gfxp) { g_wk[0].ok = g_wk[1].ok = false; g_wk_n = -1; render_settings_small(t, fb, stride, bright_pct, volume); return; }
+#if PT_SWITCH_OFF
+    if (g_swo_up && g_swo_frame + 1 < g_rframe) g_swo_up = false;   /* (the settings page was away: its SWITCH OFF page with it) */
+    if (g_swo_up) g_swo_frame = g_rframe;
+#endif
     const uint32_t key = wst_key(t);
     if (!g_ms_whole_dbg) {
         if (g_wk_frame != g_rframe && g_wk_frame + 1 != g_rframe) g_wk_run0 = g_rframe;
@@ -1169,6 +1376,9 @@ void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, 
                       && kp->frame < g_rframe && kp->frame >= g_wk_run0;
     g_ms_in = true; g_dirty_hold = true; g_wk_n = -1;
     g_wst_bright = bright_pct; g_wst_volume = volume;
+#if PT_SWITCH_OFF
+    if (keep && g_swo_up) { g_wk_n = 0; kp->frame = g_rframe; g_wk_kept_n++; g_ms_in = false; return; }   /* (under the page nothing moves) */
+#endif
     if (keep) { wst_sliders(fb, stride, bright_pct, volume); kp->frame = g_rframe; g_wk_kept_n++; g_ms_in = false; return; }
     g_wk_whole_n++;
     ctx_t c = ctx_full(fb, stride, 1.0f);
@@ -1212,6 +1422,14 @@ void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, 
     button(&c, WST_RX, WST_CY(WST_R_UPDATES), WST_BTN_W, WST_CH, W_BTN_FILL, MSP_TEAL, "", 3);
     blit_icon(&c, WST_RX + 10, WST_CY(WST_R_UPDATES) + (WST_CH - icon_settings_updates.h) / 2, &icon_settings_updates, 255);
     draw_text(&c, WST_RX + 60, WST_CY(WST_R_UPDATES) + (WST_CH - 21) / 2, 3, 0xffffff, "CHECK");
+#if PT_UPD_HINT_SHOW
+    if (net_port_hint_offer()) hint_mark(&c, WST_RX + WST_BTN_W - 4, WST_CY(WST_R_UPDATES) + 4, 14);   /* (0.4.5, placement 3) on CHECK's corner */
+#endif
+#if PT_SWITCH_OFF
+    draw_text(&c, SWO_X, WST_BY(WST_R_UPDATES), 3, MSP_TEAL, "SWITCH OFF");
+    button(&c, SWO_X, WST_CY(WST_R_UPDATES), SWO_W, WST_CH, W_BTN_FILL, MSP_TEAL, "", 3);
+    swo_power_sign(&c, SWO_X + SWO_W / 2, WST_CY(WST_R_UPDATES) + WST_CH / 2 + 1, MSP_TEAL);
+#endif
     draw_text(&c, WST_RX, WST_BY(WST_R_LINK), 3, MSP_TEAL, "TANK LINK");
     button(&c, WST_RX, WST_CY(WST_R_LINK), WST_BTN_W, WST_CH, W_BTN_FILL, MSP_TEAL, "", 3);
     blit_icon(&c, WST_RX + 10, WST_CY(WST_R_LINK) + (WST_CH - icon_settings_link.h) / 2, &icon_settings_link, 255);
@@ -1232,6 +1450,9 @@ void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, 
     {   char ver[64]; snprintf(ver, sizeof ver, "V%s %s  BUILD %s", PT_RELEASE, PT_RELEASE_STAGE, version_port_string());
         draw_text_8px(&c, WST_LX, WC_Y + WC_H - 16, MSP_DIM, ver); }
     wst_sliders(fb, stride, bright_pct, volume);
+#if PT_SWITCH_OFF
+    if (g_swo_up) swo_page(&c);
+#endif
     g_wk_n = -1;                                                       /* (drawn whole: turned whole) */
     if (!g_ms_whole_dbg) { kp->fb = fb; kp->key = key; kp->ok = true; kp->frame = g_rframe; kp->other = g_ctx_other; }
     g_ms_in = false;
@@ -1242,6 +1463,14 @@ void render_settings(const tank_t *t, uint16_t *fb, int stride, int bright_pct, 
 int render_settings_tap(float x, float y, int *value) {
     if (g_big_pocket || s_gfxp) return render_settings_tap_small(x, y, value);
     *value = 0;
+#if PT_SWITCH_OFF
+    if (g_swo_up) {                                   /* the page up: its two buttons and nothing else (a band round each, fingers report low) */
+        if (y < SWO_BY - 14 || y >= SWO_BY + SWO_BH + 20) return SET_TAP_NONE;
+        if (x >= SWO_NO_X - 16 && x < SWO_NO_X + SWO_BW + 16) return SET_HIT_SWO_NO;
+        if (x >= SWO_YES_X - 16 && x < SWO_YES_X + SWO_BW + 16) return SET_HIT_SWO_YES;
+        return SET_TAP_NONE;
+    }
+#endif
     const int rh = w_rail_hit(x, y);
     if (rh == WR_N) return WST_HIT_TO_TANK;
     if (rh == WR_KEEPER) return WST_HIT_TO_KEEPER;
@@ -1263,16 +1492,42 @@ int render_settings_tap(float x, float y, int *value) {
     }
     if (x < WST_RX - 16) return SET_TAP_NONE;
     if (row == WST_R_FEED) { if (x >= WST_RX + WST_SEG_DX + WST_SEG_W + 12) return SET_TAP_NONE; *value = x < WST_RX + WST_SEG_W + (WST_SEG_DX - WST_SEG_W) / 2; return SET_TAP_FEED; }
+#if PT_SWITCH_OFF
+    if (row == WST_R_UPDATES && x >= (WST_RX + WST_BTN_W + SWO_X) / 2) return x < SWO_X + SWO_W + 16 ? SET_HIT_SWO_ROW : SET_TAP_NONE;   /* (the gap between the two: halved) */
+#endif
     if (x >= WST_RX + WST_BTN_W + 16) return SET_TAP_NONE;
     return row == WST_R_UPDATES ? SET_TAP_UPDATES : row == WST_R_LINK ? SET_TAP_LINK : SET_TAP_NONE;
 }
+#if PT_SWITCH_OFF
+/* START OVER ON THE TAB5 (render.h): the title's band - the word's box and a finger's slop round it, under the pane's top */
+#define WST_TITLE_HIT(x_, y_) ((y_) >= WC_Y + 8 && (y_) < WC_Y + 64 && (x_) >= WC_X + (WC_W - text_w("SETTINGS", 4)) / 2 - 40 \
+                               && (x_) < WC_X + (WC_W + text_w("SETTINGS", 4)) / 2 + 40)
+static bool g_so_live; static double g_so_t0; static float g_so_px, g_so_py;   /* a press on the title, in hand: when (a double,
+                                                                 as t->clock: tank.h), where */
+#endif
 int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
     if (g_big_pocket || s_gfxp) return render_settings_touch_small(t, x, y, down, value);
     int r = SET_TAP_NONE; *value = 0;
+#if PT_SWITCH_OFF
+    if (down && !s_set_down) {                                  /* a press: on the title (no page over it), the hold starts */
+        g_so_live = !g_swo_up && WST_TITLE_HIT(x, y); g_so_t0 = t->clock; g_so_px = x; g_so_py = y;
+    } else if (!down) g_so_live = false;
+    else if (g_so_live) {
+        const float dx = x - g_so_px, dy = y - g_so_py;
+        if (dx * dx + dy * dy >= 24 * 24 || !WST_TITLE_HIT(x, y)) g_so_live = false;   /* moved off: no hold (lift and press again) */
+        else if (t->clock - g_so_t0 >= ADV_BOOT_HOLD_S) {      /* held: once, and the rest of the press is nothing */
+            g_so_live = false; s_set_hit = SET_TAP_NONE; s_set_down = true;
+            return SET_TAP_START_OVER;
+        }
+    }
+#endif
     const bool slid = s_set_hit == SET_TAP_BRIGHT || s_set_hit == SET_TAP_VOLUME;
     if (down && !s_set_down) {                                  /* press */
         s_set_px = x; s_set_py = y;
         s_set_hit = set_updback_spent(t, x, y) ? SET_TAP_NONE : render_settings_tap(x, y, &s_set_hv);   /* (where the UPDATES page's BACK just was: spent) */
+#if PT_SWITCH_OFF
+        g_swo_press_kind = s_set_hit == SET_HIT_SWO_YES ? g_swo_bat : -1;   /* (the page's action as it was drawn when pressed) */
+#endif
         if (s_set_hit == SET_TAP_BRIGHT || s_set_hit == SET_TAP_VOLUME) { r = s_set_hit == SET_TAP_BRIGHT ? SET_TAP_BRIGHT_LIVE : SET_TAP_VOLUME_LIVE; *value = s_set_hv; }
     } else if (down && slid) {                                  /* a slider under a finger: the knob follows it, however far up or down the finger wanders */
         const bool brt = s_set_hit == SET_TAP_BRIGHT;
@@ -1299,6 +1554,14 @@ int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
                 if (changed) render_gfx_owe(t);
                 r = SET_TAP_VIG; *value = v;
             } else if (h == SET_TAP_UPDATES || h == SET_TAP_LINK) r = h;
+#if PT_SWITCH_OFF
+            else if (h == SET_HIT_SWO_ROW) { render_switch_off_open(true); r = SET_TAP_SWO_PAGE; *value = 1; }
+            else if (h == SET_HIT_SWO_NO) { g_swo_up = false; r = SET_TAP_SWO_PAGE; *value = 0; }
+            else if (h == SET_HIT_SWO_YES && g_swo_press_kind != g_swo_bat) r = SET_TAP_NONE;   /* (the gauge turned the page under the finger: the
+                                                                  button it pressed is not the one it let go of - nothing; the keeper taps again) */
+            else if (h == SET_HIT_SWO_YES && g_swo_bat) r = SET_TAP_SWITCH_OFF;   /* (the page stays: the glass goes dark, or the platform refused and it shows the cable) */
+            else if (h == SET_HIT_SWO_YES) { g_swo_up = false; r = SET_TAP_DARK_GLASS; }
+#endif
             else if (h == WST_HIT_TO_TANK) r = SET_TAP_TO_TANK;
             else if (h == WST_HIT_TO_KEEPER) r = SET_TAP_TO_KEEPER;
             else if (h == WST_HIT_TO_SHOP) r = SET_TAP_TO_SHOP;
@@ -1312,6 +1575,9 @@ int render_settings_touch(tank_t *t, float x, float y, bool down, int *value) {
 /* (the tests, the shots) where a control is, frame px: a slider at a percent, or a button */
 void render_big_settings_where(int what, int pct, int *x, int *y) {
     switch (what) {
+#if PT_SWITCH_OFF
+    case BIGSET_TITLE: *x = WC_X + WC_W / 2; *y = WC_Y + 20 + 14; return;
+#endif
     case BIGSET_BRIGHT: *x = WST_SX(pct); *y = WST_CY(WST_L_BRIGHT) + WST_CH / 2; break;
     case BIGSET_VOLUME: *x = WST_SX(pct); *y = WST_CY(WST_L_VOLUME) + WST_CH / 2; break;
     case BIGSET_LIGHT_PREV: *x = WST_LX + WST_ARW_W / 2; *y = WST_CY(WST_L_LIGHT) + WST_CH / 2; break;
@@ -1321,6 +1587,11 @@ void render_big_settings_where(int what, int pct, int *x, int *y) {
     case BIGSET_FEED_ON: *x = WST_RX + WST_SEG_W / 2; *y = WST_CY(WST_R_FEED) + WST_CH / 2; break;
     case BIGSET_FEED_OFF: *x = WST_RX + WST_SEG_DX + WST_SEG_W / 2; *y = WST_CY(WST_R_FEED) + WST_CH / 2; break;
     case BIGSET_UPDATES: *x = WST_RX + WST_BTN_W / 2; *y = WST_CY(WST_R_UPDATES) + WST_CH / 2; break;
+#if PT_SWITCH_OFF
+    case BIGSET_SWITCH_OFF: *x = SWO_X + SWO_W / 2; *y = WST_CY(WST_R_UPDATES) + WST_CH / 2; break;
+    case BIGSET_SWO_YES: *x = SWO_YES_X + SWO_BW / 2; *y = SWO_BY + SWO_BH / 2; break;
+    case BIGSET_SWO_NO: *x = SWO_NO_X + SWO_BW / 2; *y = SWO_BY + SWO_BH / 2; break;
+#endif
     default: *x = WST_RX + WST_BTN_W / 2; *y = WST_CY(WST_R_LINK) + WST_CH / 2; break;
     }
 }
@@ -2161,7 +2432,9 @@ void render_big_library_where(int what, int *x, int *y) {
  * frame's page went through here (main.c: only then is ADVANCED a kept page - its other pages are drawn whole). */
 _Static_assert(BIG_WL_X == WL_X && BIG_WL_W == WL_W && BIG_WD_X == WD_X && BIG_WD_W == WD_W && BIG_WC_Y == WC_Y && BIG_WC_H == WC_H && BIG_WC_X == WC_X && BIG_WC_W == WC_W, "render.h's copy of the wide frame");
 static unsigned g_wstill_frame = ~0u;
+#ifndef PT_BIG_POCKET_CONST
 bool render_big_pocket(void) { return g_big_pocket; }
+#endif
 bool render_big_still_drawn(void) { return g_wstill_frame == g_rframe; }
 bool render_big_still_begin(uint16_t *fb, int stride, uint32_t key) {
     g_wstill_frame = g_rframe;

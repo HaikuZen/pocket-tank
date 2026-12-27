@@ -36,8 +36,10 @@
 #include "director.h"
 #ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
 #include "radio_hosted.h"
+#include "home_net.h"
 #endif
 #include "update.h"
+#include "upd_hint.h"         /* (0.4.5) PT_UPD_HINT_SHOW and the boot line's words (off) */
 #include "advanced.h"
 #include "shelf.h"
 #include "collection.h"
@@ -49,6 +51,7 @@ static void request_sd(int op);             /* (below, beside request_update) */
 #endif
 #include "net_time.h"
 #include "clock_gate.h"
+#include "rtc_judge.h"   /* (0.4.4) rtcj_unix_sane: the year cap on the save's stamp */
 #include <sys/time.h>
 #include "model_trailer.h"
 #include "esp_ota_ops.h"
@@ -78,6 +81,8 @@ static void request_sd(int op);             /* (below, beside request_update) */
 #include "driver/gpio.h"
 #include "esp_sleep.h"
 #include "esp_idf_version.h"
+#include "esp_rom_sys.h"          /* (esp_rom_software_reset_system: the 0.4.4 bench sleep's whole-chip restart) */
+#include "esp_attr.h"             /* (RTC_NOINIT_ATTR) */
 #include "driver/rtc_io.h"
 #include "soc/soc_caps.h"
 
@@ -371,7 +376,7 @@ static bool woke_from_deep_sleep(void) {
 static void bb_fill(bb_state_t *s, bool grace, float fps) {
     memset(s, 0, sizeof *s);
 #ifdef TANK_P4
-    (void)grace; (void)fps; return;             /* (the big screens keep no black box in 0.4.3: nothing to read) */
+    (void)grace; s->fps = fps; s->pct = battery_pct(); s->mv = battery_port_vbat_mv(); return;   /* (the big screens: the breadcrumb's few facts, blackbox_p4.c) */
 #endif
     s->pct = battery_pct();                     /* (first: battery_port_state reads what it read) */
     const int st = battery_port_state();
@@ -493,7 +498,9 @@ static bool night_powers_off(void) {        /* the night: a power-off (the clock
 }
 static int64_t s_rebase_unix, s_rebase_us;  /* a first sync, applied once the save has loaded on the old clock */
 static float s_boot_lived_h;
-static char s_boot_sync[96] = "no sync at this boot";   /* what this boot's sync did, for `clock` (the USB log of a boot off the cable is gone) */
+static char s_boot_sync[96] = "no sync at this boot";
+static bool s_rebase_check;                 /* (0.4.4) the rebase is THE CLOCK CHECK's step after the load (clock_gate.h) */
+static bool s_rebase_ahead;                 /* (0.4.4) ... and the chip was AHEAD of the network: the chip is written before the save */   /* what this boot's sync did, for `clock` (the USB log of a boot off the cable is gone) */
 /* The sync runs in a worker; the glass is drawn by the boot task alone. The
  * panel driver is one task's at a time (esp_lcd's SPI io keeps a plain
  * in-flight count and takes the bus per call): 0.3.2 drew this page from its
@@ -505,10 +512,25 @@ static volatile bool s_sync_finished;
 static bool s_sync_ok, s_sync_quick;
 static int64_t s_sync_u, s_sync_at;
 static TaskHandle_t s_sync_waiter;
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+/* (0.4.4) THE BIG SCREENS' CAP: the boot waits at most this long for the time (the port's own 30 s budget does not bound a
+   C6 that stops answering: hosted's requests wait 5 s each). Past it the tank starts; the check runs on to its end
+   unheard (its answer is not taken), and the radio stays the station's until it has let go (common/home_net.h) */
+#define SYNC_CAP_US 45000000LL
+static volatile bool s_sync_dropped;
+#endif
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+static portMUX_TYPE s_sync_mux = portMUX_INITIALIZER_UNLOCKED;   /* (the review's 3) finished and dropped decided under one lock: either */
+#endif                                                           /* the check's answer is taken, or it is dropped - never both, never neither */
 static void sync_worker(void *arg) {
     (void)arg;
     s_sync_ok = net_time_sync(&s_sync_u, &s_sync_at, s_sync_quick);
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    portENTER_CRITICAL(&s_sync_mux); s_sync_finished = true; const bool dropped = s_sync_dropped; portEXIT_CRITICAL(&s_sync_mux);
+    if (!dropped)                            /* (a dropped check wakes nobody: the boot task has moved on) */
+#else
     s_sync_finished = true;
+#endif
     xTaskNotifyGive(s_sync_waiter);
     vTaskDelete(NULL);
 }
@@ -526,17 +548,61 @@ static bool net_clock_asks(void) {
 #endif
     return s_pmic;
 }
+#ifndef TANK_P4
+static int64_t saved_stamp_peek(void) {    /* (0.4.4) the stored save's stamp before the tank loads (the clock check) - read here,
+                                               not through persist_port_load: a peek that fails must never turn the saves off */
+    nvs_handle_t h; size_t len = 0; int64_t u = 0;
+    if (nvs_open(SAVE_NVS_NS, NVS_READONLY, &h) != ESP_OK) return 0;
+    if (nvs_get_blob(h, SAVE_NVS_KEY, NULL, &len) == ESP_OK && len) {
+        void *b = malloc(len);
+        if (b && nvs_get_blob(h, SAVE_NVS_KEY, b, &len) == ESP_OK) u = progression_blob_saved_unix(b, len);
+        free(b);
+    }
+    nvs_close(h);
+    return u;
+}
+#endif
 static void net_clock_boot(uint16_t *fb) {  /* before the tank exists: the radio has the internal heap to itself */
-    if (!net_clock_asks() || !net_saved()) return;
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    /* THE BIG SCREENS (0.4.4, common/home_net.h): no PMIC and no night power-off - a saved network, and the radio update
+       done with the C6, and clock_gate.h decides as on a pocket tank (a dormant wake on a good clock does not ask) */
+    { const bool saved = net_saved(); home_net_c6_t c6; if (!home_net_boot_may(saved, saved ? radio_hosted_c6_flash(&c6) : HN_C6_NEVER)) return; }
+#else
+    if (!net_clock_asks() || !net_saved()) return;   /* (the fork: the FNK0115 / CrowPanel P4 too - net_clock_asks) */
+#endif
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    /* (0.4.4, common/home_net.h) a clock that cannot be right - years past the build's year, or before it - never gives up
+       its first sync: a saved network is asked at every boot until it sets the clock (the Tab5 seeded 17 years ahead) */
+    const clock_gate_in_t g = { .rtc = s_rtc, .real = nvs_u8("netclk", 0), .set = clock_port_now_unix() != 0, .ok_before = nvs_u8("netok", 0),
+                                .lag = clock_lag_of(nvs_u8("netlag", 255)),
+                                .gave = home_net_gave(nvs_u8("netgave", 0), home_net_clock_doubtful(clock_port_now_unix(), HOME_NET_YEAR(__DATE__))),
+                                .missed = net_time_missed() };
+#else
     const clock_gate_in_t g = { .rtc = s_rtc, .real = nvs_u8("netclk", 0), .set = clock_port_now_unix() != 0, .ok_before = nvs_u8("netok", 0),
                                 .lag = clock_lag_of(nvs_u8("netlag", 255)), .gave = nvs_u8("netgave", 0), .missed = net_time_missed() };
+#endif
     const bool real = g.real, set = g.set;
-    const clock_gate_t d = clock_gate(&g);   /* common/clock_gate.h: an owed clock always asks; nothing owed, no page */
+#ifdef TANK_P4
+    const int64_t saved_u = 0;               /* (0.4.4) THE CLOCK CHECK is the pocket boards' (S3): the big screens keep wifi-044's rule */
+#else
+    const int64_t saved_u = s_rtc && set ? saved_stamp_peek() : 0;   /* (0.4.4: THE CLOCK CHECK, clock_gate.h - pocket boards only) */
+#endif
+    const clock_gate_t d = clock_check(clock_gate(&g), &g, (long long)(clock_port_now_unix() - saved_u), saved_u > 0);
     if (d == CLOCK_SKIP_GOOD) return;        /* a deep-sleep wake on a good clock, or a chip that ran all night */
     if (d == CLOCK_SKIP_RAN) { snprintf(s_boot_sync, sizeof s_boot_sync, "not asked: the last try failed, but the chip ran on since a good sync (nothing owed)"); return; }
     if (d == CLOCK_SKIP_GAVE_UP) { snprintf(s_boot_sync, sizeof s_boot_sync, "not asked: %d failed tries, the chip keeps its own time", g.gave); return; }
-    const bool quick = d == CLOCK_ASK_QUICK;   /* the router not seen at the last boot: two sweeps, the whole 30 s once it is seen */
+    const bool quick = d == CLOCK_ASK_QUICK || d == CLOCK_ASK_CHECK;   /* the router not seen at the last boot (or only a check): two sweeps, the whole 30 s once it is seen */
+    const bool check = d == CLOCK_ASK_CHECK;
+    if (check) ESP_LOGI(TAG, "clock: the chip says %lld min away since the save: asking the internet to check it", (long long)(clock_port_now_unix() - saved_u) / 60);
     s_sync_quick = quick;
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    {   /* (0.4.4, common/home_net.h; Strato 11-28) give up after the first look when no saved network is seen - the long look
+           only for a set clock that cannot be right */
+        const bool long_look = home_net_long_look(set, clock_port_now_unix(), HOME_NET_YEAR(__DATE__));
+        net_time_set_early(!long_look);
+        if (long_look) ESP_LOGI(TAG, "clock: the long look (the clock cannot be right): up to 30 s for a network not seen");
+    }
+#endif
     int64_t u = 0, at = 0;
     bool ok;
     s_sync_finished = false; s_sync_waiter = xTaskGetCurrentTaskHandle();
@@ -547,30 +613,103 @@ static void net_clock_boot(uint16_t *fb) {  /* before the tank exists: the radio
                                                 another way from the tank that followed it): a ROTATION lock as kept, else the IMU's, live */
         do {                                 /* the page until the worker is done - no time limit: the tank never shares the panel */
             display_port_set_quarter((uq & UPD_WAY_FIXED) ? (uq & 3) : imu_port_quarter());
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+            { char line[48]; net_time_look_line(line, sizeof line); render_clock_sync_line(fb, TANK_W, (esp_timer_get_time() - t0) / 1e6f, line); }
+#else
             render_clock_sync(fb, TANK_W, (esp_timer_get_time() - t0) / 1e6f);
+#endif
             display_port_flush(fb);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(40));
+#ifdef TANK_P4
+            { extern void display_port_p4_turn_wait(void); display_port_p4_turn_wait(); }   /* (0.4.4) one buffer: its turn done before it is drawn again (update_mode.c) */
+#endif
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+            if (!s_sync_finished && esp_timer_get_time() - t0 > SYNC_CAP_US) {
+                portENTER_CRITICAL(&s_sync_mux); if (!s_sync_finished) s_sync_dropped = true; portEXIT_CRITICAL(&s_sync_mux);
+                if (s_sync_dropped) break;           /* (finished in the meantime: its answer is taken below, as any) */
+            }
+#endif
         } while (!s_sync_finished);
-        u = s_sync_u; at = s_sync_at; ok = s_sync_ok;
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+        if (s_sync_dropped) { ok = false; ESP_LOGW(TAG, "clock: the time check passed %lld s - the tank starts without it", SYNC_CAP_US / 1000000); }
+        else
+#endif
+        { u = s_sync_u; at = s_sync_at; ok = s_sync_ok; }
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+        if (!s_sync_dropped) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));   /* (its notice, if the loop left before taking it: no stray one later) */
+        {   /* (0.4.4) every ending but the time got says so on the same page, HOME_NET_END_MS, before the tank (no touch is read here) */
+            const int end = s_sync_dropped ? HN_END_RADIO : ok ? HN_END_GOT : net_time_end();
+            const char *say = home_net_end_line(end);
+            if (say) {
+                ESP_LOGI(TAG, "clock: the page says %s", say);
+                const int64_t t1 = esp_timer_get_time();
+                while (esp_timer_get_time() - t1 < HOME_NET_END_MS * 1000LL) {
+                    render_clock_sync_line(fb, TANK_W, (esp_timer_get_time() - t0) / 1e6f, say);
+                    display_port_flush(fb);
+                    vTaskDelay(pdMS_TO_TICKS(40));
+#ifdef TANK_P4
+                    { extern void display_port_p4_turn_wait(void); display_port_p4_turn_wait(); }
+#endif
+                }
+            }
+        }
+#endif
+#if PT_UPD_HINT_SHOW
+        if (ok && net_port_hint_boot_line()) {   /* (0.4.5, the update hint, placement 1; prepared, not approved: upd_hint.h) once per
+                                                    release, on this page, before the tank: no buttons, nothing to tap */
+            const int64_t t1 = esp_timer_get_time();
+            while (esp_timer_get_time() - t1 < 2500000LL) {
+                render_clock_sync_line(fb, TANK_W, (esp_timer_get_time() - t0) / 1e6f, UH_W_BOOT);
+                display_port_flush(fb);
+                vTaskDelay(pdMS_TO_TICKS(40));
+#ifdef TANK_P4
+                { extern void display_port_p4_turn_wait(void); display_port_p4_turn_wait(); }
+#endif
+            }
+        }
+#endif
     } else ok = net_time_sync(&u, &at, quick);   /* no glass (or no task): ask in place */
-    if (!ok) nvs_u8_put("netok", 0);         /* (a good try's netok waits for the chip to have the time: below, and net_clock_rebase) */
+    if (!ok && !check) nvs_u8_put("netok", 0);   /* (a good try's netok waits for the chip to have the time: below, and net_clock_rebase;
+                                                   a failed CHECK says nothing about the clock: the chip's time stands, nothing written) */
     if (s_rtc && set && !real) nvs_u8_put("netgave", ok ? 0 : nvs_u8("netgave", 0) + 1);
-    snprintf(s_boot_sync, sizeof s_boot_sync, "%s%s", ok ? "got the time" : "FAILED: ", ok ? "" : net_time_why());
+    snprintf(s_boot_sync, sizeof s_boot_sync, "%s%s", ok ? "got the time" : check ? "check FAILED, the chip's time kept: " : "FAILED: ", ok ? "" : net_time_why());
     if (!ok) {
         nvs_handle_t h;
         if (nvs_open("tank", NVS_READWRITE, &h) == ESP_OK) { nvs_set_str(h, "netwhy", net_time_why()); nvs_commit(h); nvs_close(h); }
-        ESP_LOGW(TAG, "clock: no time from the internet - %s; tonight is a deep sleep, the next wake asks again",
-                 set ? "the clock runs on as it was" : "it resumes at the save, the stretch is owed");
+        if (check) ESP_LOGW(TAG, "clock: no time from the internet for the check - the chip's time stands");
+        else ESP_LOGW(TAG, "clock: no time from the internet - %s; tonight is a deep sleep, the next wake asks again",
+                      set ? "the clock runs on as it was" : "it resumes at the save, the stretch is owed");
         return;
     }
     int64_t now = u + (esp_timer_get_time() - at) / 1000000;
+    {   /* (0.4.5) A NETWORK-CONFIRMED YEAR LIFTS THE CAP (rtc_judge.h): before the clock is set from it, so a time past the build's
+           cap is not read back as unset; only ever raised (a year 2000..2099, one byte in NVS) */
+        const int y = now > 0 ? rtcj_year_of(now) : 0;
+        const int ny = y >= RTCJ_YEAR_MIN && y <= 2099 ? rtcj_net_year_step(rtcj_net_year, y) : rtcj_net_year;   /* (a year a sync at most) */
+        if (ny > rtcj_net_year) {
+            rtcj_net_year = (int16_t)ny;
+            if (nvs_u8("netyr", 0) < ny - 2000) nvs_u8_put("netyr", ny - 2000);
+        }
+    }
+    if (check) {                             /* (0.4.4) THE CLOCK CHECK: the chip ran, nothing owed - how far off was it? */
+        const int64_t was = clock_port_now_unix(), off = was - now, aoff = off < 0 ? -off : off;
+        ESP_LOGI(TAG, "clock: the check: the chip was %lld s %s", (long long)aoff, off >= 0 ? "ahead" : "behind");
+        if (clock_check_after_load((long long)off, (long long)(now - saved_u))) {   /* BEHIND, or the save itself stamped ahead: the boot
+                                                lives the chip's account; the step after the load, nothing lived for it */
+            s_rebase_unix = u; s_rebase_us = at; s_rebase_check = true; s_rebase_ahead = off > 0;
+            snprintf(s_boot_sync, sizeof s_boot_sync, "checked: the chip was %u h %u min %s; stepped, nothing lived", (unsigned)(aoff / 3600 % 100000), (unsigned)(aoff / 60 % 60), off < 0 ? "BEHIND" : "AHEAD (the save too)");
+            return;
+        }
+        if (aoff > CLOCK_CHECK_SLACK_S)       /* AHEAD (C1704): set back below, before the load - the boot lives the real time away */
+            snprintf(s_boot_sync, sizeof s_boot_sync, "checked: the chip was %u h %u min AHEAD, set right before the time away", (unsigned)(aoff / 3600 % 100000), (unsigned)(aoff / 60 % 60));
+        else snprintf(s_boot_sync, sizeof s_boot_sync, "checked: the chip was right (%u s off)", (unsigned)(aoff % 1000));
+    }
     if (real) {
         int64_t was = clock_port_now_unix();
         struct timeval tv = { .tv_sec = (time_t)now }; settimeofday(&tv, NULL);
         /* the battery page's stamp, if it was taken on the late clock, moves with it (0.4.3, battery.h); with that clock
            lost since (it had stopped: nothing to measure the jump from) such a stamp cannot be placed, and is dropped */
-        if (was) battery_clock_moved(&s_bh, now - was, BAT_CLOCK_PAID);
-        else battery_clock_unknown(&s_bh);
+        battery_clock_synced(&s_bh, now, was);   /* (0.4.4: a stamp taken on a clock that ran ahead moves back with it, or goes) */
         if (battery_take_save(&s_bh)) bat_hist_save();
         battery_clock_owed(&s_bh, false);    /* (on real time from here: what the chip's write makes of netlag is the next boot's) */
         if (rtc_port_store()) clock_lag_put(0, 1);   /* a chip that stopped (or lagged) runs on real time again: paid, nothing owed (written
@@ -579,7 +718,7 @@ static void net_clock_boot(uint16_t *fb) {  /* before the tank exists: the radio
         ESP_LOGI(TAG, "clock: set from the internet (%s) - the time away is lived through at this boot",
                  was ? "it had run on" : "it had stopped with the power");
         if (was) ESP_LOGI(TAG, "clock: it was %lld s %s", (long long)(now > was ? now - was : was - now), now >= was ? "behind (owed time, lived now)" : "ahead");
-        snprintf(s_boot_sync, sizeof s_boot_sync, "got the time: %s", was ? "the clock had run on (corrected)" : "the clock had stopped (the time away lived from the save)");
+        if (!check) snprintf(s_boot_sync, sizeof s_boot_sync, "got the time: %s", was ? "the clock had run on (corrected)" : "the clock had stopped (the time away lived from the save)");
     } else {
         nvs_u8_put("netok", 1);              /* (netclk is still 0: the gate asks until the rebase has written it) */
         s_rebase_unix = u; s_rebase_us = at;
@@ -601,7 +740,14 @@ static void net_clock_rebase(void) {        /* after progression_boot / _wake: a
     const int64_t reb_was = clock_port_now_unix();
     settimeofday(&tv, NULL);
     if (!reb_jump && reb_was) reb_jump = (int64_t)tv.tv_sec - reb_was;
+    /* (0.4.4) THE CLOCK CHECK's step writes the save and the chip on the new clock, the order by the step's way, so a cut
+       between them leaves the chip's account short of its save: the next boot lives nothing, with or without a network.
+       The chip BEHIND: the save first (a chip left behind its save). The chip AHEAD (the save was stamped ahead too): the
+       chip first - the save first would leave an ahead chip over a right save, and a boot with no network lived the jump. */
+    const bool chip_first = !s_rebase_check || s_rebase_ahead;
+    if (!chip_first) progression_save(&tank);
     const bool stored = rtc_port_store();    /* a chip-board: the chip moves onto real time with the clock */
+    if (s_rebase_check && chip_first) progression_save(&tank);
     nvs_u8_put("netclk", 1);
     if (reb_jump) {                          /* the battery page's stamp is on the old clock too (0.4.3, battery.h) - after netclk:
                                                 a cut before it leaves the stamp unmoved, never moved twice by a rebase run again */
@@ -610,11 +756,12 @@ static void net_clock_rebase(void) {        /* after progression_boot / _wake: a
     }
     battery_clock_owed(&s_bh, false);
     if (stored) clock_lag_put(0, 1);         /* on real time: nothing owed (0.4.1; a chip not written keeps what it had) */
-    s_rebase_us = 0;
+    s_rebase_us = 0; s_rebase_check = s_rebase_ahead = false;
     progression_settings_changed();          /* the save stamps the new clock within SAVE_MIN_GAP_S: the one before it carries the
                                                 old clock (the no-cell 1.8's chip was 9 h behind, 2026-10-24) and a power cut
                                                 before the heartbeat would live that jump */
-    ESP_LOGI(TAG, "clock: on real time from now on%s", s_pmic ? " - nights can be a power-off" : " (no PMIC: the night stays a deep sleep)");
+    ESP_LOGI(TAG, "clock: on real time from now on%s", night_powers_off() ? " - nights can be a power-off" : "");   /* (0.4.5: said only
+                                                where it is so - not on a board with no PMIC power-off, the Tab5 and the big screens) */
 }
 void device_clock_log(void) {               /* director `clock` */
     char why[80] = "none"; size_t n = sizeof why;
@@ -622,7 +769,7 @@ void device_clock_log(void) {               /* director `clock` */
     if (nvs_open("tank", NVS_READONLY, &h) == ESP_OK) { if (nvs_get_str(h, "netwhy", why, &n) != ESP_OK) snprintf(why, sizeof why, "none"); nvs_close(h); }
     const int lag = clock_lag_of(nvs_u8("netlag", 255)), miss = net_time_missed();
     ESP_LOGI(TAG, "clock: this boot %s | lived at boot %.2f h | now %lld | RTC chip %s | network %s | real time %s | last sync %s | last failure: %s | owed: %s | router not seen: %d %s | tonight: %s",
-             s_boot_sync, s_boot_lived_h, (long long)clock_port_now_unix(), !s_rtc ? "no" : rtc_port_stopped() ? "yes, STOPPED at this boot (lost power)" : rtc_port_unread() ? "yes, NO ANSWER at this boot" : "yes", net_saved() ? "saved" : "none",
+             s_boot_sync, s_boot_lived_h, (long long)clock_port_now_unix(), !s_rtc ? "no" : rtc_port_mode12() ? (rtc_port_stopped() ? "yes, STOPPED at this boot (it was in 12-hour mode: set to 24)" : "yes, NO ANSWER at this boot (in 12-hour mode, not cleared)") : rtc_port_stopped() ? "yes, STOPPED at this boot (lost power)" : rtc_port_unread() ? "yes, NO ANSWER at this boot" : "yes", net_saved() ? "saved" : "none",
              nvs_u8("netclk", 0) ? "yes" : "not yet", nvs_u8("netok", 0) ? "ok" : "failed or never", why,
              lag == CLOCK_LAG_OWED ? "YES (resumed at a save, the next good sync pays it)" : lag == CLOCK_LAG_NONE ? "no" : "not known (no 0.4.1 sync or seed yet)",
              miss, miss == 1 ? "check" : "checks", night_powers_off() ? "power-off" : "deep sleep, the clock running");
@@ -649,6 +796,9 @@ static void enter_sleep_for(int wake_after_s) {
     }
     if (link_dev_busy()) { ESP_LOGW(TAG, "a sleep refused: the radio chip is being updated (UPDATING YOUR DEVICE)"); return; }   /* (0.4.3, the one install) */
     ota_valid_now("a sleep");                  /* (before the save and any power cut below) */
+#if defined(TANK_P4) && RENDER_CARD2X
+    { extern void device_side_keep_release(void); device_side_keep_release(); }   /* (the card's kept pictures: given back, as after a card closes) */
+#endif
     int pct0 = battery_pct(), mv0 = battery_port_vbat_mv();
     int64_t grace_us = wake_after_s > 0 ? DIRECTOR_GRACE_US : s_rtc ? SLEEP_GRACE_US : SLEEP_GRACE_CLOCKLESS_US;
     ESP_LOGI(TAG, "sleep: save, panel off, %d s grace then %s | battery %d%% %d mV",
@@ -669,6 +819,10 @@ static void enter_sleep_for(int wake_after_s) {
     batlog_add(pct0, mv0, display_port_brightness(), true, "sleep");
     imu_port_sleep();          /* quiesce BEFORE the rails cycle (latch-up guard) */
     display_port_sleep();
+#if defined(TANK_P4) && !defined(TANK_TAB5_HW)
+    const bool boot_at_entry = !gpio_get_level(BTN_SLEEP);   /* (the Waveshare screens, 0.4.4 review: BOOT down here is a press begun after the
+                                                                 one that asked for this sleep - "press again to wake" - not one to wait out) */
+#endif
     keys_up_wait("before the grace");
     const bool boot_stuck = !gpio_get_level(BTN_SLEEP), pwr_stuck = pwr_sense_down();   /* (a stuck line's GPIO wake is not armed - it would
                                                    end the grace at once; the PMIC poll and the other key still wake it) */
@@ -688,6 +842,10 @@ static void enter_sleep_for(int wake_after_s) {
        night is the glass dark with the tank running on (time never freezes), until a finger
        lands on the glass or BOOT is pressed. Polled, 30 ms: no light sleep, no grace to end. */
     ESP_LOGI(TAG, "sleep: the glass is dark; a touch or BOOT wakes it");
+#if defined(TANK_P4) && !defined(TANK_TAB5_HW)
+    if (boot_at_entry) { pressed = true; ESP_LOGI(TAG, "sleep: BOOT pressed again as the glass went dark - the wake"); }
+    else
+#endif
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(30));
         wdt_feed();                              /* (the tank task is watched: a dark glass is not a hung one - the 0.4.3 review) */
@@ -844,6 +1002,130 @@ static void enter_poweroff(void) {
     deep_sleep_now(0);   /* no PMIC (QEMU / bring-up) or write failed */
 }
 void device_poweroff(void) { enter_poweroff(); }   /* director `poweroff` */
+#if defined(TANK_P4) && !defined(TANK_TAB5_HW) && defined(TANK_POWER_BENCH)   /* (a bench build only: PT_POWER_BENCH=1) */
+/* THE WAVESHARE BOARDS' SLEEP, ON THE BENCH (0.4.4, docs/home-power-0.4.4.md section 4; director `p4sleep`; the 10.1 is
+   the board it is tried on - nothing a keeper reaches). The board's touch interrupt is GPIO 33 and BOOT is GPIO 35 (the
+   schematic): neither is a low-power pad (GPIO 0..15), so neither can wake a DEEP sleep, and the RESET key restarts the
+   P4's own clock - the time away would be lost. So two modes are measured:
+     deep S:  deep sleep, woken by the timer alone after S s; the C6 held in reset and the backlight pin held low through
+              it (single-pin hold: silicon v3.0 on, the 10.1 is v3.2). The wake is a deep-sleep boot (the night's path).
+     light S: light sleep, woken by a touch (GPIO 33, at the level it is not resting at), BOOT, or the timer after S s (0:
+              none); the C6 held in reset unless `keepc6`. Then the whole chip reset the radio's own clean restart uses
+              (esp-hosted-mcu#240: a CPU reset leaves the SDMMC host's state behind), the tank loaded fresh.
+   Before the reset the wall clock it should read is kept in memory that survives it; the boot says whether the clock
+   came through (`p4sleep:` lines). A hang anywhere: the RESET key; nothing here can leave a board that will not boot */
+#define P4_PIN_TP_INT_WS 33
+#define P4_PIN_C6_RST_WS 54
+#define P4SLP_MAGIC 0x50345350u
+typedef struct { uint32_t magic; int64_t unix_should, slept_us; int cause, mode, rc; } p4slp_note_t;
+static RTC_NOINIT_ATTR p4slp_note_t s_p4slp;
+static void p4slp_boot_note(void) {          /* (app_main, first thing) */
+    gpio_hold_dis((gpio_num_t)P4_PIN_C6_RST_WS); gpio_hold_dis((gpio_num_t)P4_PIN_LCD_BL);   /* a deep sleep's holds end with it */
+    if (s_p4slp.magic != P4SLP_MAGIC) return;
+    s_p4slp.magic = 0;
+    const int64_t now = clock_port_now_unix();
+    ESP_LOGW(TAG, "p4sleep: back from a %s sleep of %.1f s (woken by %s, sleep call %d) | the clock %lld, it should read about %lld (%+lld s)%s",
+             s_p4slp.mode ? "LIGHT" : "DEEP", s_p4slp.slept_us / 1e6, s_p4slp.cause == ESP_SLEEP_WAKEUP_GPIO ? "touch or BOOT" : s_p4slp.cause == ESP_SLEEP_WAKEUP_TIMER ? "the timer" : "?",
+             s_p4slp.rc, (long long)now, (long long)s_p4slp.unix_should, (long long)(now - s_p4slp.unix_should), now ? "" : " - the CLOCK WAS LOST");
+}
+static void p4slp_prep(const char *what) {
+    ESP_LOGI(TAG, "p4sleep %s: saving the tank, the link closed, the glass dark | free internal %u KB", what, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
+    touch_port_confirm_answer(-1);
+    link_dev_sleep();
+    adv_close();
+    tank_link_swap_park(&tank);
+    if (!progression_save(&tank)) ESP_LOGE(TAG, "p4sleep: the tank save failed - going on, the last good save stands");
+    bat_hist_save();
+    snapshot_fish();
+    audio_port_sleep();
+    display_port_sleep();
+    vTaskDelay(pdMS_TO_TICKS(100));
+}
+static void p4slp_c6_hold(void) {
+    gpio_set_direction((gpio_num_t)P4_PIN_C6_RST_WS, GPIO_MODE_OUTPUT); gpio_set_level((gpio_num_t)P4_PIN_C6_RST_WS, 0);
+}
+void device_p4_sleep(bool deep, int secs, bool keep_c6) {
+    if (render_reset_erase_armed() || link_dev_busy()) { ESP_LOGW(TAG, "p4sleep refused: ERASE EVERYTHING or the radio update is under way"); return; }
+    if (deep && secs < 1) { ESP_LOGW(TAG, "p4sleep deep: give the seconds (nothing else can wake it)"); return; }
+    ota_valid_now("a sleep");
+    p4slp_prep(deep ? "deep" : "light");
+    if (!keep_c6) p4slp_c6_hold();
+    s_p4slp.mode = deep ? 0 : 1; s_p4slp.rc = 0;
+    if (deep) {
+        gpio_hold_en((gpio_num_t)P4_PIN_C6_RST_WS);
+        gpio_set_direction((gpio_num_t)P4_PIN_LCD_BL, GPIO_MODE_OUTPUT); gpio_set_level((gpio_num_t)P4_PIN_LCD_BL, 0); gpio_hold_en((gpio_num_t)P4_PIN_LCD_BL);
+        s_p4slp.unix_should = clock_port_now_unix() + secs; s_p4slp.slept_us = (int64_t)secs * 1000000; s_p4slp.cause = ESP_SLEEP_WAKEUP_TIMER;
+        s_p4slp.magic = P4SLP_MAGIC;
+        ESP_LOGI(TAG, "p4sleep deep: %d s, the C6 %s, then the wake is a boot", secs, keep_c6 ? "left running" : "held in reset");
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000ULL);
+        esp_deep_sleep_start();
+    }
+    const int idle = gpio_get_level((gpio_num_t)P4_PIN_TP_INT_WS);
+    gpio_set_direction((gpio_num_t)P4_PIN_TP_INT_WS, GPIO_MODE_INPUT);
+    gpio_wakeup_enable((gpio_num_t)P4_PIN_TP_INT_WS, idle ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+    gpio_wakeup_enable(BTN_SLEEP, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+    if (secs > 0) esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000ULL);
+    ESP_LOGI(TAG, "p4sleep light: touch (GPIO 33 rests %s) or BOOT%s wakes it, the C6 %s", idle ? "high" : "low", secs > 0 ? " or the timer" : "", keep_c6 ? "left running" : "held in reset");
+    vTaskDelay(pdMS_TO_TICKS(50));
+    const int64_t u0 = clock_port_now_unix(), t0 = esp_timer_get_time();
+    s_p4slp.rc = (int)esp_light_sleep_start();
+    s_p4slp.slept_us = esp_timer_get_time() - t0;
+    s_p4slp.cause = (int)esp_sleep_get_wakeup_cause();
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    gpio_wakeup_disable((gpio_num_t)P4_PIN_TP_INT_WS); gpio_wakeup_disable(BTN_SLEEP);
+    s_p4slp.unix_should = u0 + s_p4slp.slept_us / 1000000;
+    s_p4slp.magic = P4SLP_MAGIC;
+    ESP_LOGW(TAG, "p4sleep light: awake after %.1f s (cause %d, sleep call %d) - the whole chip restarts now", s_p4slp.slept_us / 1e6, s_p4slp.cause, s_p4slp.rc);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    p4slp_c6_hold(); vTaskDelay(pdMS_TO_TICKS(50));
+    esp_rom_software_reset_system();
+    esp_restart();
+}
+#endif
+#ifdef TANK_TAB5_HW
+/* THE TAB5 SWITCHED OFF (0.4.4): the tank saved as for a power-off, the clock chip's wake alarm set `minutes` ahead (0:
+   none - the side button brings it back), then the power controller asked to let go (PWROFF_PULSE). A board still on 2 s
+   later (the controller kept it) says so and restarts - never a deep sleep with nothing to wake it. Two callers:
+   SWITCH OFF on the settings page (minutes 0, on battery only - the platform asks the gauge first) and the bench's
+   `tab5off` (PT_POWER_BENCH). The bench sitting 11-29 (a87f09e7, battery alone): off, the green light off; one tap on in
+   5-6 s; `tab5off 15` up by itself at 16:00. The next boot is a cold boot: progression_boot lives the time off from the
+   clock chip (as a pocket tank's night), and that boot's rtcj_rx_setup clears any alarm left on the chip */
+extern void display_port_tab5_pwroff(void);
+static void tab5_power_off(int minutes, const char *who) {
+    ota_valid_now("a power-off");
+    ESP_LOGI(TAG, "%s: saving the tank, %s, then PWROFF_PULSE | battery %d%% %d mV", who, minutes > 0 ? "the clock chip's wake alarm set" : "no wake alarm (the side button turns it on)",
+             battery_pct(), battery_port_vbat_mv());
+    touch_port_confirm_answer(-1);
+    link_dev_sleep();
+    adv_close();
+    tank_link_swap_park(&tank);
+    if (!progression_save(&tank)) ESP_LOGE(TAG, "%s: the tank save failed - going on, the last good save stands", who);
+    wdt_feed();
+    bat_hist_save();
+    audio_port_sleep();
+    batlog_add(battery_pct(), battery_port_vbat_mv(), display_port_brightness(), true, "off");
+    imu_port_sleep();
+    display_port_sleep();
+    if (minutes > 0 && !rtc_port_wake_in(minutes)) ESP_LOGW(TAG, "%s: the wake alarm was not set: only the side button will turn it on", who);
+    {   bb_state_t bs; bb_fill(&bs, true, 0); blackbox_event(BB_EV_POWEROFF, &bs); blackbox_crumb_phase(BB_PH_POWEROFF); }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    display_port_tab5_pwroff();
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    /* (0.4.4, the bench 11-28) the off pulse switched the Tab5 off WITH the cable in and a battery fitted: USB does not
+       hold the supply up. Still on here means the pulse did not take (the power controller missed it) */
+    ESP_LOGW(TAG, "%s: still on 2 s after the off pulse (the power controller did not take it) - restarting", who);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+#endif
+#if defined(TANK_TAB5_HW) && defined(TANK_POWER_BENCH)   /* (a bench build only: PT_POWER_BENCH=1) */
+void device_tab5_off(int minutes) {
+    if (render_reset_erase_armed() || link_dev_busy()) { ESP_LOGW(TAG, "tab5off refused: ERASE EVERYTHING or the radio update is under way"); return; }
+    tab5_power_off(minutes, "tab5off");
+}
+#endif
 
 /* the PWR key, asked of the PMIC ten times a second: a short press sleeps
  * (the grace, then power-off), 1.5 s powers off at once. The boot's first
@@ -1535,8 +1817,31 @@ void device_shelf_cmd(int argc, char **argv) {
         s_sh_card = -1; s_sh_ren = false; s_sh_rm = false;
     }
 }
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+/* (0.4.5) A KEEPER'S RESTART WAITS FOR THE RADIO CHIP'S UPDATE. While the handover checks, readies, writes or greets the C6
+   (radio_hosted_update_waits), a software restart would leave its check cut (c6_ho.h rule e): the automatic checks stop for
+   that stage, and the update over Wi-Fi then says NEEDS THE CABLE where a LINK tap would do. So CHECK FOR UPDATES, ADD A
+   NETWORK, SWAP IN and ERASE EVERYTHING do nothing then - nothing saved, moved, shelved or erased - and the tank says NOT YET
+   at once (the pages closed, the approved card: notice.h NOTICE_RADIO_NOT_YET). Those states always end (the check's asks are
+   bounded, READY gives up after 2 minutes of a busy glass): the longest a keeper is held in one boot is about 2.5 minutes,
+   or the write's own time with UPDATING YOUR DEVICE up. true = refused */
+static bool radio_says_not_yet(const char *what) {
+    if (!radio_hosted_update_waits()) return false;
+    ESP_LOGW(TAG, "%s: not now - the radio chip's update is under way (state %d): NOT YET, nothing saved, moved or erased", what, radio_hosted_handover_state(NULL));
+    touch_port_dismiss();
+    notice_radio_not_yet();
+    return true;
+}
+/* (0.4.5 audit) START OVER's ERASE EVERYTHING tapped: asked at that step (render_reset_set_erase_gate), so a keeper is not
+   sent through its pages and a 3 s hold to be told NOT YET. Asked here, not when the prompt opens: RESET THIS TANK restarts
+   nothing and stays usable. Same task as the touch port's poll */
+static bool erase_gate(void) { return radio_says_not_yet("START OVER: ERASE EVERYTHING"); }
+#endif
 /* SWAP IN: everything saved, the tanks moved (shelf_swap journals it), a restart into the other one */
 static void shelf_swap_in(int i) {
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    if (radio_says_not_yet("MY TANKS: SWAP IN")) return;     /* (0.4.5) before anything is saved or moved: the console's `shelf swap` too */
+#endif
     const shelf_tank_t *t = shelf_get(i);
     if (!t) return;
     int tw, th; render_shelf_thumb_size(&tw, &th);
@@ -1705,6 +2010,9 @@ static void shelf_tap(float x, float y, int64_t press_us) {   /* (press_us: when
             int mode = r == SHC_TAP_PAUSED ? SHELF_TIME_PAUSED : SHELF_TIME_DORMANT;
             if (shelf_set_time(i, mode, clock_port_now_unix())) ESP_LOGI(TAG, "MY TANKS: %s %s", shelf_get(i)->name, mode ? "PAUSED" : "DORMANT");
         } else if (r == SHC_TAP_SWAP) {                      /* the button answers at once; the swap runs once the glass is dark */
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+            if (radio_says_not_yet("MY TANKS: SWAP IN tapped")) return;   /* (0.4.5) no fade to dark for a swap that cannot run */
+#endif
             s_swap_i = i; s_swap_t0 = esp_timer_get_time(); s_swap_go = false;
             ESP_LOGI(TAG, "MY TANKS: SWAP IN %s tapped - the pulse, the fade, then the swap", shelf_get(i)->name);
         }
@@ -1746,6 +2054,47 @@ static void shelf_tap(float x, float y, int64_t press_us) {   /* (press_us: when
         if (at != -2) open_wait_start(&s_card_wait, esp_timer_get_time());   /* (its SWAP IN / MORE over places 4-5) */
     }
 }
+#if defined(TANK_P4) && !defined(TANK_TAB5_HW)
+/* BOOT TWICE ON THE WAVESHARE SCREENS (0.4.4, Strato 11-29 "we have one button on these waveshare boards we need to know what
+   it does and how we make most use of it"): BOOT is their only key and, with no PMIC, a press darkens the glass - which took
+   the second press of BOOT twice as the wake, so MY TANKS (and the touch lock's way back, its padlock) could never open.
+   Now a SHORT press (the pocket rule: under BTN_DOUBLE_US held) darkens the backlight at once, then watches BOOT for
+   BTN_DOUBLE_US: a second press begun in that window (held BOOT2_DOWN_US, past a bounce) is BOOT twice - the light back,
+   MY TANKS by shelf_toggle and its guards, as the pocket boards. No second press: the dark glass, as before (the glass was
+   already dark). A long press darkens the glass as it always did. Not the Tab5 (its key is the power controller's) */
+#define BOOT2_DOWN_US 30000
+extern void display_port_backlight_raw(int duty);              /* (display_port_jd9365.c: the LED straight, no floor - until the next level) */
+static void boot_dark_or_tanks(bool short_press, int64_t up_at) {
+    if (!short_press) { enter_sleep(); return; }
+    display_port_backlight_raw(0);                              /* dark at once (the glass goes dark before the sleep's save) */
+    int64_t lo = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        wdt_feed();
+        const int64_t t = esp_timer_get_time();
+        if (!gpio_get_level(BTN_SLEEP)) { if (!lo) lo = t; if (t - lo >= BOOT2_DOWN_US) break; }
+        else lo = 0;
+        if (!lo && t - up_at > BTN_DOUBLE_US) break;
+    }
+    if (lo && lo - up_at > BTN_DOUBLE_US) {                     /* a press begun after the window (the review): "press again to wake" - the tank
+                                                                   back, no sleep. (Begun later still, as the sleep starts: enter_sleep_for wakes) */
+        keys_up_wait("a wake");
+        display_port_set_brightness(display_port_brightness());
+        s_btn_once = false;
+        ESP_LOGI(TAG, "BOOT again after %lld ms: the tank, not the dark glass", (lo - up_at) / 1000);
+        return;
+    }
+    if (lo) {                                                   /* BOOT twice */
+        keys_up_wait("BOOT twice");                              /* (its release is this press's: never a new one) */
+        display_port_set_brightness(display_port_brightness());   /* the light back, at its level */
+        s_btn_once = false;
+        shelf_toggle();
+        return;
+    }
+    enter_sleep();
+    display_port_set_brightness(display_port_brightness());     /* (a sleep refused - ERASE EVERYTHING, the radio's update - leaves the glass lit) */
+}
+#endif
 static void sleep_button_poll(int64_t now) {
     if (gpio_get_level(BTN_SLEEP)) {
         if (s_btn_armed && s_btn_low_since && !s_btn_used) {
@@ -1754,7 +2103,11 @@ static void sleep_button_poll(int64_t now) {
                 if (s_btn_once && s_btn_low_since - s_btn_up_at <= BTN_DOUBLE_US) { s_btn_once = false; shelf_toggle(); }
                 else { s_btn_once = true; s_btn_up_at = now; }
             } else s_btn_once = false;
+#if defined(TANK_P4) && !defined(TANK_TAB5_HW)
+            if (!s_pmic && held >= BTN_DEBOUNCE_US) boot_dark_or_tanks(s_btn_once && s_btn_up_at == now, now);
+#else
             if (!s_pmic && held >= BTN_DEBOUNCE_US) enter_sleep();
+#endif
         }
         s_btn_armed = true; s_btn_low_since = 0; s_btn_used = false;
     } else if (s_btn_armed) {
@@ -1818,6 +2171,9 @@ static float s_bat_frac; static bool s_bat_chg, s_bat_ok, s_bat_low;
 static int s_bat_state = BAT_ON_BATTERY, s_bat_mv;   /* BAT_*; VBAT, read with the gauge (the page shows it) */
 static int64_t s_bat_popup_us;              /* the cable went in: the pill shows until then */
 static int s_bat_fake = -1, s_bat_fake_state;   /* director `battery N [charging|full|plugged]`: a staged gauge, for the camera (-1 = the real one) */
+#if PT_SWITCH_OFF && defined(TANK_TAB5_HW)
+static bool s_swo_batt;                     /* (0.4.4) the gauge says ON BATTERY - confirmed, never a staged one: SWITCH OFF may let the power go */
+#endif
 #ifdef TANK_P4
 extern int display_port_p4_debug_mask(void);
 static bool s_no_prefetch;                 /* director `p4 8`: the scene prefetch DMA off (the white-flash bisect) */
@@ -1859,6 +2215,19 @@ static void battery_frame(int64_t now) {
     bat_us = now;
     s_bat_ok = battery_port_read(&s_bat_frac, &s_bat_chg);
     s_bat_state = s_bat_ok ? battery_port_state() : BAT_ON_BATTERY;
+#ifdef TANK_TAB5_HW
+    {   /* (0.4.5) THE TAB5 ON ITS BATTERY saves every 120 s, not 10 min: its key cuts the power with no save first, so a press
+           loses at most two minutes. The real gauge only (a staged one moves nothing); the cable in, or no reading: 10 min */
+        const bool short_hb = battery_save_short(s_bat_ok, s_bat_state, s_bat_fake >= 0);   /* (battery.c: --selftest-tab5-save asks it) */
+        static int8_t was_short = -1;
+        if (short_hb != was_short) { progression_heartbeat_short(short_hb); was_short = short_hb;
+            ESP_LOGI(TAG, "save heartbeat %d s (%s)", (int)progression_heartbeat_s(), short_hb ? "on battery" : "the cable in, or no gauge"); }
+    }
+#endif
+#if PT_SWITCH_OFF && defined(TANK_TAB5_HW)
+    s_swo_batt = s_bat_ok && s_bat_state == BAT_ON_BATTERY && s_bat_fake < 0;   /* SWITCH OFF's word: the real gauge, a pack shown and feeding the board */
+    render_switch_off_power(s_swo_batt);
+#endif
     if (s_bat_fake >= 0) { s_bat_ok = true; s_bat_frac = s_bat_fake / 100.0f; s_bat_state = s_bat_fake_state; }   /* staged: that level, that cable, whatever the real one says */
     s_bat_chg = s_bat_state == BAT_CHARGING;
     if (!s_bat_ok) return;
@@ -1902,7 +2271,9 @@ static void reset_tank(void) {
  * progression_erase_all (every tank, the sand dollars, everything bought, the collection; the Wi-Fi only if its box was
  * ticked), then a restart, so the board comes up exactly as a fresh one does: the boot show, one tank, two fry, the welcome.
  * Kept: the touch map and the battery's size (NVS `adv`), the battery's history (`bat`) and log, brightness, volume,
- * GRAPHICS and the VIGNETTE (`gfx`, `vigoff`), the board code and HATCHERY CREW (`wifi`: code, crew). A power cut: progression.h (the boot finishes it). */
+ * GRAPHICS and the VIGNETTE (`gfx`, `vigoff`), the board code and HATCHERY CREW (`wifi`: code, crew), the internet's year
+ * (`tank/netyr`, 0.4.5: persist_port_erase takes only the save and its books) and the update hint (`wifi/hint`, 0.4.5:
+ * net_port_creds_forget takes the networks, not the hint, even with the Wi-Fi box ticked). A power cut: progression.h (the boot finishes it). */
 static void erase_everything(bool forget_wifi) {
     ESP_LOGW(TAG, "ERASE EVERYTHING: %d shelved tanks, %ld sand dollars, the tank on the glass (%d fish)%s", shelf_count(), (long)tank.sd_balance, tank.n_fish,
              forget_wifi ? ", and the Wi-Fi" : " - the Wi-Fi kept");
@@ -1957,6 +2328,15 @@ void device_dirty_mask_for_radio(bool radio) {
     if (!held) xSemaphoreGive(s_render_lock);
     ESP_LOGI(TAG, "dirty mask %s | internal heap %u KB", radio ? "to PSRAM: the radio comes up" : "back in internal RAM: the radio is down", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
 }
+#if defined(TANK_P4) && RENDER_CARD2X
+void device_side_keep_release(void) {        /* THE CARD'S NEIGHBOURS KEPT: their pictures' memory back on the way into sleep - under the render lock
+                                                (the bake task may be mid-slice on one) */
+    const bool held = s_render_held;
+    if (s_render_lock && !held) xSemaphoreTake(s_render_lock, portMAX_DELAY);
+    render_side_keep_release();
+    if (s_render_lock && !held) xSemaphoreGive(s_render_lock);
+}
+#endif
 void device_grass_loop_on(bool on) {         /* director `grassloop`: under the render lock (0.4.2 review: the loop's banks swap and its memory goes - never under a
                                                 core-1 slice; the director runs before the frame takes the lock) */
     const bool held = s_render_held;
@@ -1990,6 +2370,13 @@ static void bake_task(void *arg) {
         else if (!s_render_wants && esp_timer_get_time() + 5000 < s_bake_deadline && xSemaphoreTake(s_render_lock, pdMS_TO_TICKS(40))) {
             const int64_t t0 = esp_timer_get_time(); s_bake_wait_us += t0 - tw; s_bake_takes++;
             do {                                            /* slices while the flush's window lasts (a slice is under ~5 ms): never a frame kept waiting */
+#if defined(TANK_P4) && RENDER_CARD2X
+                {   const int64_t ks = esp_timer_get_time();    /* (THE CARD'S NEIGHBOURS KEPT, 0.4.5: a step of a picture the card's frame ordered, first) */
+                    const int kind = render_side_keep_bake_slice(&tank);
+                    if (kind) render_side_keep_slice_time(kind, (unsigned)(esp_timer_get_time() - ks));
+                    r = kind != 0; }
+                if (!r)
+#endif
                 r = render_grass_loop_bake_slice(&tank);
                 if (r) s_bake_slices++;
             } while (r && !s_render_wants && esp_timer_get_time() + 5000 < s_bake_deadline
@@ -2015,6 +2402,9 @@ static void start_tank_task(void *arg) {
     const size_t big = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     const bool bake = s_render_lock && big >= BAKE_STACK + BAKE_SPARE && xTaskCreatePinnedToCore(bake_task, "bake", BAKE_STACK, NULL, 6, &s_bake_h, 1) == pdPASS;
     render_set_grass_loop_task(bake);
+#if defined(TANK_P4) && RENDER_CARD2X
+    render_side_keep_async(bake);                   /* (THE CARD'S NEIGHBOURS KEPT: the pictures made on this task, never on a frame; no task - inline) */
+#endif
 #ifdef TANK_P4
     { extern void split_task_start(void); split_task_start(); }
 #endif
@@ -2099,7 +2489,7 @@ static void tank_task(void *arg) {
         pwr_key_poll(now);
         imu_port_poll(now);
         if (imu_port_moving()) audio_port_prewarm();   /* in a hand: the codec stays warm (docs/AUDIO.md) */
-        if (imu_port_handled()) tank_handled(&tank);   /* ... and the light stays on (two polls of motion: a bump on the desk is not a pick-up) */
+        if (imu_port_handled()) tank_moved(&tank);     /* ... and the light stays on (not just after an AUTO double-tap put it out, 0.4.4) (two polls of motion: a bump on the desk is not a pick-up) */
         { static int kept = -1, kept_side = -1; int q = imu_port_quarter();   /* the live way up, kept for the next boot (a turn is rare: one NVS byte) */
           if (kept < 0) { kept = nvs_u8("inv", 0); kept_side = nvs_u8("side", 0); }
           int live = (q & 2) != 0, side = q & 1;     /* "inv" stays the turned-over half (an older build reads it); "side" is the rest (0.3.9.3) */
@@ -2132,6 +2522,11 @@ static void tank_task(void *arg) {
         director_poll(&tank);
         link_dev_poll(&tank);              /* the tank link with ghost fish, while `link on` (docs/tank-link-0.4.md) */
         int ans = touch_port_confirm_take();
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+        if ((ans == RESET_ANS_ERASE || ans == RESET_ANS_ERASE_WIFI) && radio_says_not_yet("ERASE EVERYTHING")) ans = RESET_ANS_NONE;   /* (0.4.5) before ERASING
+                                              is drawn: nothing erased, the prompt closed, NOT YET. (0.4.5 audit: START OVER's ERASE EVERYTHING
+                                              asks first - erase_gate - so this is an update that began during the pages or the hold) */
+#endif
         if (ans == RESET_ANS_ERASE || ans == RESET_ANS_ERASE_WIFI) {   /* (0.4.2) the hold is done: ERASING goes on the glass FIRST - the erase
                                               blocks this task for a while (the glass froze on the last frame of the hold, Strato's
                                               watch); it begins below, once that page has been drawn and the panel has it */
@@ -2155,6 +2550,21 @@ static void tank_task(void *arg) {
              what the page shows is what is kept; written only when it differs from what is stored) */
           else if (w == SET_TAP_GFX) { if (nvs_u8("gfx", 0) != v) nvs_u8_put("gfx", v); ESP_LOGI(TAG, "settings: graphics %s (saved; the render takes it up at its next frame)", render_gfx_name()); }
           else if (w == SET_TAP_VIG) { if (nvs_u8("vigoff", 255) != !v) nvs_u8_put("vigoff", !v); ESP_LOGI(TAG, "settings: vignette %s (saved; the render takes it up at its next frame)", v ? "ON" : "OFF"); }
+#if PT_SWITCH_OFF && defined(TANK_TAB5_HW)
+          /* SWITCH OFF (0.4.4): the gauge asked again here - a cable in since the page went up refuses it (the page, still up,
+             shows THE CABLE IS IN at its next frame); DARK GLASS is the night's own dark glass (the tank lives on under it) */
+          else if (w == SET_TAP_SWITCH_OFF && (render_reset_erase_armed() || link_dev_busy())) ESP_LOGW(TAG, "settings: SWITCH OFF refused - ERASE EVERYTHING or the radio chip's update is under way");
+          else if (w == SET_TAP_SWITCH_OFF && !render_switch_off_answer(battery_port_tab5_on_battery_now()))   /* (a reading of its own, now) */
+              ESP_LOGW(TAG, "settings: SWITCH OFF refused - a reading now does not say ON BATTERY (%d mV): the page shows THE CABLE IS IN", battery_port_vbat_mv());
+          else if (w == SET_TAP_SWITCH_OFF) tab5_power_off(0, "SWITCH OFF");
+          else if (w == SET_TAP_DARK_GLASS) enter_sleep();
+          /* START OVER ON THE TAB5 (0.4.5): the settings title held 5 s is its BOOT hold + tap - the same prompt and steps (touch port) */
+          else if (w == SET_TAP_START_OVER) {                       /* (its guards checked in the port: the padlock, a prompt, ADVANCED, the radio's update) */
+              if (touch_port_shelf()) shelf_close();                 /* the chord's order: MY TANKS closes first, and stays shut (TCH-3) */
+              s_shelf_want = false;
+              if (!touch_port_confirm_up()) { touch_port_confirm_open(); ESP_LOGI(TAG, "settings title held %.0f s: reset prompt", ADV_BOOT_HOLD_S); }
+          }
+#endif
 #ifdef TANK_WIDE
           else if (w == SET_TAP_SD_EXPORT || w == SET_TAP_SD_IMPORT) request_sd(w == SET_TAP_SD_IMPORT ? SDB_IMPORT : SDB_EXPORT);   /* the SD CARD page: save, restart, the boot uses the card */
 #endif
@@ -2256,6 +2666,11 @@ static void tank_task(void *arg) {
         battery_frame(now);
         if (!s_jm) {
         if (llm_ok && advisor_core_damaged()) notice_model_damaged();   /* a decision's odds were not numbers (once per start) */
+#if defined(CONFIG_POCKET_TANK_RADIO_HOSTED) && defined(TANK_P4)
+        if (notice_radio_not_yet_queued() && !radio_hosted_update_waits()) {   /* (0.4.5 audit) the radio chip's update is over: a NOT YET
+                                                                   still waiting its turn (a card up, a page over the tank) is no longer true */
+            notice_radio_not_yet_drop(); ESP_LOGI(TAG, "NOT YET: the radio chip's update is over - the card still queued is dropped"); }
+#endif
         extern bool director_notice_hold;
         notice_tick(&tank, dt, director_notice_hold || tank.ui_cover || setup_holds_notices(&tank) || s_loading_last   /* every setup page and a fry's welcome first (setup.c, the
                                                                    sim's rule too, 0.4.3 audit r1 TP-8 / TP-9b: MORE's pages hold them now - one came
@@ -2331,6 +2746,13 @@ static void tank_task(void *arg) {
                     loading = now - s_load_t0 < 15000000LL;
                     if (!loading) { s_loaded = true; ESP_LOGW(TAG, "loading: 15 s and the loop is not whole - the tank as it is"); }
                 } else if (s_load_t0) { s_loaded = true; ESP_LOGI(TAG, "loading: the tank is ready after %lld ms", (now - s_load_t0) / 1000); }
+#ifdef TANK_P4
+                /* (0.4.5, Strato 12-17: "the tank froze for a second and then completely restarted") A START WITH THE LIGHT OFF has no
+                   boot show, as on the pocket boards: there the grass loop's warming opens LOADING on the first frame and the dark ends it.
+                   The big screens run no loop, so the show stayed owed and played, 1.7 s of still picture first, at the first lights-on -
+                   minutes or days after the start. light_known: the tick has read the light the save left */
+                else if (tank.light_known && tank.night) { s_loaded = true; ESP_LOGI(TAG, "loading: started with the light off - no boot show, now or at the first light"); }
+#endif
             }
             s_loading_last = loading;
             touch_port_set_quiet(loading);             /* the boot show takes no tap (0.4, the 11-02 sweep) */
@@ -2675,6 +3097,15 @@ static void tank_task(void *arg) {
                          render_prof_us[6] / 1e3f / frames,
                          card_frames ? card_us / 1e3f / card_frames : 0.0f, (unsigned long)card_frames, (unsigned long)cover_frames,
                          tank.veg_growth[0], tank.veg_growth[1], tank.veg_growth[2], render_gfx_name());
+#if defined(TANK_P4) && RENDER_CARD2X
+                {   static unsigned s_nk_last_built = ~0u;      /* THE CARD'S NEIGHBOURS KEPT (0.4.5): its bake slices, when pictures were made in this period */
+                    unsigned b, r, f, ck, bad, rel, mb, mc; size_t held;
+                    render_side_keep_stats(&b, &r, &f); render_side_keep_checks(&ck, &bad, &rel); render_side_keep_slice_max(&mb, &mc); render_side_keep_held(&held);
+                    if (b != s_nk_last_built && s_nk_last_built != ~0u)
+                        ESP_LOGI("display", "card pictures: built %u, checks passed %u FAILED %u, refused %u | longest bake slice: build %.2f ms, check %.2f ms | %u KB held",
+                                 b, ck - bad, bad, r, mb / 1000.0f, mc / 1000.0f, (unsigned)(held / 1024));
+                    s_nk_last_built = b; }
+#endif
                 if (render_gfx_level() == RENDER_GFX_MEDIUM) {   /* GRAPHICS MEDIUM: THE NIGHT PICTURE (render.c THE TWO BANKS) - held or not, in use, the bakes of each bank */
                     size_t nb; const int nm = render_grass_loop_night_held(&nb); int db, ndb; render_grass_loop_bank_bakes(&db, &ndb);
                     ESP_LOGI("display", "gfx MEDIUM: night picture %s (%d moments, %u KB) | day %d of %d moments | moments baked: day %d, night %d | psram %u KB free",
@@ -2858,6 +3289,13 @@ static void request_update(bool add) {
         ESP_LOGW(TAG, "CHECK FOR UPDATES refused: ERASE EVERYTHING is about to begin");
         return;
     }
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    /* (0.4.5, the CHECK FOR UPDATES trap) while the radio chip's update is being checked or written, a restart would cut it -
+       the handover would mark it a crashed check and stop by itself (c6_ho.h rule e). No restart then: the pages close and
+       the tank says NOT YET at once, the words update mode would say (notice.h NOTICE_RADIO_NOT_YET). Nothing in the handover
+       changes; idle, CHECK FOR UPDATES and ADD A NETWORK restart as before */
+    if (radio_says_not_yet(add ? "ADD A NETWORK" : "CHECK FOR UPDATES")) return;
+#endif
     touch_port_confirm_answer(-1);
     progression_save(&tank);
     bat_hist_save();
@@ -2888,6 +3326,7 @@ static void request_sd(int op) {
 #endif
 /* the installer page asked a RUNNING tank for the networks (its Connect to /
  * Change Wi-Fi): saved the same way, then the restart into provisioning mode */
+#ifndef CONFIG_POCKET_TANK_RADIO_HOSTED   /* (0.4.4) no Improv on the big screens' radio images (director.c DIR_IMPROV) */
 void device_provision_request(void) {
     if (render_reset_erase_armed()) {           /* ERASE EVERYTHING is on the glass (ERASING) and begins within a frame or two: Wi-Fi setup
                                                    would take its page down and drop it - the key does nothing just now */
@@ -2902,14 +3341,38 @@ void device_provision_request(void) {
     ota_valid_now("Wi-Fi setup");            /* (as request_update: a new build's restart into provisioning is no failed boot to roll back) */
     provision_mode_request();                /* restarts */
 }
+#endif
 
 void app_main(void) {
-    ESP_LOGI(TAG, "pocket-tank v%s %s (build %s) for %s boot%s", PT_RELEASE, PT_RELEASE_STAGE, version_port_string(), PT_BOARD,
+#ifdef TANK_POWER_BENCH
+#define PT_BENCH_TAG " - POWER BENCH build (p4sleep/tab5off), not a release"
+#else
+#define PT_BENCH_TAG ""
+#endif
+    ESP_LOGI(TAG, "pocket-tank v%s %s (build %s) for %s boot%s" PT_BENCH_TAG, PT_RELEASE, PT_RELEASE_STAGE, version_port_string(), PT_BOARD,
              WOKE_BY(ESP_SLEEP_WAKEUP_EXT0) || WOKE_BY(ESP_SLEEP_WAKEUP_EXT1) ? " (woken by button)" : "");
     blackbox_boot_begin();                   /* THE BLACK BOX (0.4.3): the reset reason and the run before's breadcrumb, before anything else runs */
+#if !defined(TANK_P4) && defined(PT_POCKET_ICONS_PAGED)
+    { extern void icons_pg_init(void); icons_pg_init(); }   /* THE POCKET BOARDS' PAGE ICONS (0.4.5, off by default): their sizes in place before anything draws */
+#endif
+#if defined(TANK_P4) && defined(PT_ICONS_PACKED)
+    {   /* THE BIG SCREENS' ICONS (0.4.5, app room move 8): their pixels unpacked into their PSRAM pool now, before anything can
+           draw one and before the tank task starts (never mid-frame), checked against their hash; if not, every icon is drawn
+           as nothing (common/icons_z.c) */
+        extern bool icons_unpack(void);
+        const int64_t t0 = esp_timer_get_time(); const bool ok = icons_unpack();
+        const float ms = (esp_timer_get_time() - t0) / 1e3f;
+        if (ok) ESP_LOGI(TAG, "icons: unpacked in %.1f ms", ms);
+        else ESP_LOGE(TAG, "icons: NOT unpacked (%.1f ms, %u KB PSRAM free) - every icon is left out", ms,
+                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    }
+#endif
     gpio_config_t btn = { .pin_bit_mask = 1ULL << BTN_SLEEP, .mode = GPIO_MODE_INPUT,
                           .pull_up_en = GPIO_PULLUP_ENABLE };
     gpio_config(&btn);
+#if defined(TANK_P4) && !defined(TANK_TAB5_HW) && defined(TANK_POWER_BENCH)
+    p4slp_boot_note();                       /* (0.4.4 bench) a `p4sleep`'s pins let go; the clock it came back with */
+#endif
 #if SOC_GPIO_SUPPORT_HOLD_IO_IN_DSLP && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
     gpio_deep_sleep_hold_dis();              /* a deep-sleep wake is a boot: the night's pad holds end here */
 #endif
@@ -2918,6 +3381,8 @@ void app_main(void) {
     sd_backup_boot();                        /* THE SD CARD page's visit, if one was asked: before anything reads the save, before Wi-Fi (sd_backup.h) */
     render_sd_page_note(sd_backup_note());
 #endif
+    { const int ny = nvs_u8("netyr", 0); rtcj_net_year = ny ? (int16_t)(2000 + ny) : 0; }   /* (0.4.5) the cap as the last good sync left it,
+                                                before anything reads the clock (rtc_judge.h A NETWORK-CONFIRMED YEAR) */
     director_early();                        /* the installer page's handshake, answered from here on (director.c) */
     { int carried = batlog_init();       /* the battery log survives every reset but a power-on */
       if (carried) ESP_LOGI(TAG, "batlog: %d samples carried through the reset (director `batlog` reads them)", carried); }
@@ -2958,6 +3423,9 @@ void app_main(void) {
         gpio_config(&sense);
     }
     touch_port_init();
+#ifdef CONFIG_POCKET_TANK_RADIO_HOSTED
+    render_reset_set_erase_gate(erase_gate);   /* (0.4.5 audit) ERASE EVERYTHING refused at its step, not after the 3 s hold */
+#endif
     {   /* THE TOUCH LOCK: as the keeper left it across the tank's own restarts (SWAP IN, an update, a wake from deep sleep, the
            morning after the night's power-off - 0.4 rc: that boot is a power-on too, and the lock was lost every night) - and
            OFF after any other start: a hard boot (PWR held 10 s, the battery run flat, the cable's reset, a crash). 0.3.9.6, Strato
@@ -2998,6 +3466,7 @@ void app_main(void) {
         blackbox_boot_commit(true);
         ESP_LOGW(TAG, "the watch's panel did not come up (the board not found on the I2C bus): restarting to try again");
         blackbox_crumb_phase(BB_PH_PANEL_RESTART);
+        provision_mode_keep_usb();    /* (a fresh install's USB reset: the install page's Wi-Fi step still comes after the restart) */
         vTaskDelay(pdMS_TO_TICKS(50));
         esp_restart();
     }
@@ -3009,7 +3478,9 @@ void app_main(void) {
         imu_port_seed_quarter((nvs_u8("inv", 0) ? 2 : 0) | (nvs_u8("side", 0) ? 1 : 0));   /* the way up it had before this boot (written at each turn) */
     }                                 /* (before update mode: its pages turn with the tank too, 0.3.9.3) */
     if (update_mode_pending()) { brightness_apply(false); update_mode_run(fb[0], nvs_u8("uq", 0)); }
+#ifndef CONFIG_POCKET_TANK_RADIO_HOSTED
     else if (provision_mode_wanted()) provision_mode_run(fb[0]);   /* just installed, no network yet: the page's Wi-Fi step, the glass dark */
+#endif
     s_rtc = rtc_port_init(board_i2c_bus());   /* wall clock for the ravenous rule (before the clockless night's sync) */
     net_clock_boot(fb[0]);            /* no RTC chip, a stopped one, or a chip not yet on real time, with a saved network: the time from the internet, before the advisor takes the heap */
     battery_port_key_clear();         /* a PWR press on the TIME CHECK page (up to 30 s, nothing polls the key) is not a sleep press once the tank is up (0.4 rc) */
@@ -3074,6 +3545,24 @@ void app_main(void) {
     if (card) render_set_card_cache(card);
     render_set_modal_alloc(card_bake_alloc, heap_caps_free);   /* the GIVE modal's and the gift card's bakes (THE CARDS BAKED, 0.4): lent
                                                                  while a card is up, 2 x 166 KB of PSRAM back the rest of the day (0.4.2) */
+    {   /* THE CARD'S CODE-DRAWN ICONS (0.4.4): every bitmap this board uses made now, at boot, in PSRAM - never mid-frame on
+           the tank task - and their pixels checked once against the hash the sim pins (render.h RENDER_VICONS_HASH) */
+        uint32_t vh = 0; const int64_t t0 = esp_timer_get_time(); const int n = render_vicons_warm(&vh);
+        const float ms = (esp_timer_get_time() - t0) / 1e3f;
+        if (vh == RENDER_VICONS_HASH) ESP_LOGI(TAG, "card icons: %d made in %.1f ms, pixels 0x%08x as the sim pins them", n, ms, (unsigned)vh);
+        else ESP_LOGW(TAG, "card icons: %d made in %.1f ms, pixels 0x%08x NOT as the sim pins them (0x%08x)", n, ms, (unsigned)vh, (unsigned)RENDER_VICONS_HASH);
+    }
+#ifdef TANK_P4
+    {   /* THE SHOP'S BACKGROUND PICTURES (0.4.5, THE APP'S ROOM): unpacked into PSRAM now, at boot, before the tank task starts -
+           never mid-frame - and checked against their own hash; if not, the shop draws those rows without pictures */
+        uint32_t bh = 0; const int64_t t0 = esp_timer_get_time(); const bool ok = render_bgt_warm(&bh);
+        const float ms = (esp_timer_get_time() - t0) / 1e3f;
+        if (ok && bh) ESP_LOGI(TAG, "shop pictures: unpacked in %.1f ms, bytes 0x%08x as packed", ms, (unsigned)bh);
+        else if (ok) ESP_LOGI(TAG, "shop pictures: in the image whole (PT_BGT_PACKED=0)");
+        else ESP_LOGE(TAG, "shop pictures: NOT unpacked (0x%08x, %.1f ms, %u KB PSRAM free) - the shop shows its backgrounds without them",
+                      (unsigned)bh, ms, (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    }
+#endif
     ESP_LOGI(TAG, "card cache %s", !card ? "none" : esp_ptr_external_ram(card) ? "PSRAM" : "internal SRAM");
     { void *dep = heap_caps_malloc(render_depth_buf_bytes(), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);   /* SWIM DEPTH (0.3.9.4): a fish behind or through the grass */
       render_set_depth_buf(dep);
@@ -3167,7 +3656,11 @@ void app_main(void) {
                  tank.n_fish ? tank.fish[0].hunger : 0.0f, battery_pct(), battery_port_vbat_mv());
         net_clock_rebase();
         if (clock_port_now_unix() == 0) {    /* a clockless board, or a chip that stopped, after a power cut with no time from the internet: time resumes at the save */
-            rtc_port_seed(progression_loaded_unix());
+            const int64_t st = progression_loaded_unix();
+            /* (0.4.4) a stamp past the year cap (rtc_judge.h: a save written on a chip never set, 2044) is not given back:
+               the seed starts at the build time instead, the same owed stretch, and the chip is written with it */
+            if (rtcj_seed_stamp(st) != st) ESP_LOGW(TAG, "clock: the save's stamp is past %d (a chip never set) - not given back", rtcj_year_max());
+            rtc_port_seed(rtcj_seed_stamp(st));
             battery_clock_owed(&s_bh, true);     /* edges from here are stamped on a late clock (a chip that would not answer too:
                                                     netlag is not set for it, and the next boot drops such a stamp - bat_hist_load) */
             if (!rtc_port_unread()) {        /* the chip runs on from there; the stretch is owed until a sync pays it (the next
@@ -3187,7 +3680,7 @@ void app_main(void) {
                                                 right by the next good sync, never kept. Still owed: netlag stays as it is. */
             const int64_t st = progression_loaded_unix(), now = clock_port_now_unix();
             const int lag = clock_lag_of(nvs_u8("netlag", 255));
-            if (st > now && (lag == CLOCK_LAG_OWED || (lag == CLOCK_LAG_UNKNOWN && !nvs_u8("netok", 0)))) {
+            if (st > now && rtcj_unix_sane(st) && (lag == CLOCK_LAG_OWED || (lag == CLOCK_LAG_UNKNOWN && !nvs_u8("netok", 0)))) {
                 struct timeval tv = { .tv_sec = (time_t)st }; settimeofday(&tv, NULL);
                 if (!rtc_port_unread()) rtc_port_store();
                 battery_clock_moved(&s_bh, st - now, BAT_CLOCK_STEP);   /* (an owed stamp goes up with it and stays owed: battery.h) */
